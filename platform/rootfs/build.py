@@ -13,6 +13,7 @@ the host tools the kernel and U-Boot builds use (bison, flex, mtd-utils).
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -34,7 +35,10 @@ MODULE = ROOT / 'kernel/w1700k_sdr/build/w1700k_sdr.ko'
 CLIENT_DIR = ROOT / 'kernel/w1700k_sdr/build'
 CLIENTS = ('mt7996-probe', 'mt7996-download', 'mt7996-stream', 'mt7996-ctl', 'w1700k-led',
            'w1700k-key', 'w1700k-gps-line', 'w1700k-efr32-line', 'w1700k-port-link',
-           'w1700k-port-leds')
+           'w1700k-port-leds', 'w1700k-web')
+# Our MT7996 firmware set (make -C firmware), which the unit's own web page loads without a host.
+FIRMWARE_DIR = ROOT / 'firmware/build'
+FIRMWARE_ROLES = ('patch', 'wm', 'dsp', 'wa')
 LICENSE = ROOT / 'kernel/w1700k_sdr/LICENSE.mt76'
 # Host tools that the kernel and U-Boot builds take from Buildroot.
 HOST_PACKAGES = ('host-bison', 'host-flex')
@@ -97,6 +101,31 @@ def fw_env_config():
             f'/dev/ubi0:{secondary} 0x0 {size:#x}\n')
 
 
+def firmware_files():
+    """The firmware set for the root, as {name: bytes}: its containers and the manifest
+    /usr/sbin/w1700k-firmware-load reads (the ROM the set is written for, then each container
+    in download order with its digest and its mt7996-download flag)."""
+    path = FIRMWARE_DIR / 'firmware.json'
+    require(path.is_file(), f'missing {path.relative_to(ROOT)}; run make -C firmware')
+    manifest = json.loads(path.read_text())
+    require(manifest.get('schema') == 4, 'firmware.json is not schema 4')
+    rom, containers = manifest['rom'], manifest['containers']
+    require(tuple(c['role'] for c in containers) == FIRMWARE_ROLES,
+            'firmware.json: containers must be ' + ', '.join(FIRMWARE_ROLES))
+    files = {}
+    lines = ['rom {} {} {}'.format(rom['base'], rom['size'], ' '.join(rom['sha256']))]
+    for entry in containers:
+        name, flags = entry['file'], entry.get('flags', [])
+        data = (FIRMWARE_DIR / name).read_bytes()
+        require('/' not in name and len(flags) <= 1 and len(data) == entry['size'] and
+                hashlib.sha256(data).hexdigest() == entry['sha256'],
+                f'{name} does not match firmware.json; rebuild with make -C firmware')
+        files[name] = data
+        lines.append(' '.join(['image', entry['role'], name, entry['sha256'], *flags]))
+    files['manifest'] = ('\n'.join(lines) + '\n').encode()
+    return files
+
+
 def overlay_files(with_sdr):
     """Every overlay file as {relative path: (bytes, mode)}."""
     files = {}
@@ -115,6 +144,8 @@ def overlay_files(with_sdr):
         for name in CLIENTS:
             files[f'usr/sbin/{name}'] = ((CLIENT_DIR / name).read_bytes(), 0o755)
         files['usr/share/licenses/w1700k_sdr/LICENSE.mt76'] = (LICENSE.read_bytes(), 0o644)
+        for name, data in firmware_files().items():
+            files[f'usr/share/w1700k/firmware/{name}'] = (data, 0o644)
     return files
 
 

@@ -30,8 +30,9 @@ linux: toolchain
 sdr: linux
 	$(MAKE) -C platform/linux module reader
 
-# The read-only root filesystem, with the module and clients installed.
-rootfs: sdr
+# The read-only root filesystem, with the module, the clients and our MT7996 firmware set (which
+# the unit's own web page loads) installed.
+rootfs: sdr firmware
 	$(PYTHON) platform/rootfs/build.py image
 
 # Our U-Boot, which stock U-Boot loads from NAND. Also builds mkimage.

@@ -2,5 +2,7 @@
 ::sysinit:/etc/init.d/rcS
 console::respawn:/bin/sh
 ::respawn:/usr/sbin/w1700k-keyslot serve
+# The receiver's own web page, over HTTPS on port 443 (kernel/w1700k_sdr/web.c).
+::respawn:/usr/sbin/w1700k-web
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r

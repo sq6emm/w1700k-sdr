@@ -33,6 +33,18 @@ register against a trace of MediaTek's own firmware, and takes its commands
 | Slower links | the stream's packing follows the link's speed: every slice packed to 28 bits (lossless) carries 160 Msps on 5 Gbit/s, and 320 Msps fits it at 14 bits per sample pair, the radio and the SoC each requantising part; below that the SoC requantises to 16, 14, 8 or 7 bits per sample pair with a scale per slice (up to 160 Msps), and can send in datagrams small enough for a 1500-byte MTU; see the table below |
 | Host | `w1700k-stream` receives the export and serves the IQ stream to every consumer on the host (shared memory, complex int16, gap-tagged), with an optional correction ("flatten") of the decimation's roll-off applied to the samples themselves; `w1700k-spectrum`: 262,144-point FFT at 100 frames/s over every sample, browser UI, live controls; `sdr-recv` records the stream; a SoapySDR module (`driver=w1700k`) gives it to GNU Radio and other SoapySDR programs |
 
+## Without a host: the unit's own web page
+
+The unit also serves a page of its own at `https://UNIT/` (self-signed
+certificate; the token is `ssh root@UNIT w1700k-web --token`): the receiver's
+controls, a spectrum and waterfall of the whole captured band on each of the
+three bands, an AM/FM/SSB demodulator with audio in the browser, the GPS
+receiver and the Bluetooth/Zigbee radio. Everything is worked out on the
+unit's own four cores, with no host and no 10 GbE link: the demodulator uses
+every sample up to 160 Msps (58 to 70 % of them at 320, the gaps counted and
+shown), and the spectrum is 5 to 30 looks a second at the band rather than
+every sample. See [docs/web.md](docs/web.md).
+
 ## Links slower than 10 GbE
 
 The stream fits whatever the unit's port negotiates (a 5 or 2.5 Gbit/s adapter, a
@@ -117,10 +129,12 @@ the key off or on, ten for a new key (`init/key`), fifteen to erase it.
 
 The W1700K also carries a Silicon Labs EFR32MG21 (Bluetooth LE, Zigbee,
 Thread) and an Airoha AG3352 GPS receiver. Both are off at every start-up
-unless you turn them on, and nothing on the unit uses them. Turned on, each
-one's serial port is handed to your host over ssh, where it is a serial
-device for gpsd, pygpsclient, a Bluetooth host stack or a flasher
-(details in [docs/ble-zigbee-and-gps.md](docs/ble-zigbee-and-gps.md)).
+unless you turn them on. Turned on, each one's serial port is handed to your
+host over ssh, where it is a serial device for gpsd, pygpsclient, a Bluetooth
+host stack or a flasher
+(details in [docs/ble-zigbee-and-gps.md](docs/ble-zigbee-and-gps.md)); the
+unit's own web page shows the receiver's fix and the radio's firmware to
+whoever is logged in to it.
 
 ```sh
 host/bin/w1700k gps on --keep                   # then restart the unit: the port comes with the next start
@@ -132,8 +146,8 @@ host/bin/w1700k efr32 identify                  # what firmware it runs
 host/bin/w1700k efr32 pty --name ~/w1700k-efr32
 ```
 
-Where the unit is, is yours to know: nothing reads or stores what the receiver
-says. What you send through the radio's port can make the unit transmit at
+Where the unit is, is yours to know: nothing stores what the receiver says, and
+the unit reads it only while a page you logged in to shows it. What you send through the radio's port can make the unit transmit at
 2.4 GHz; nothing in this repository does.
 
 ## Screenshots
@@ -158,7 +172,7 @@ between them, in 1.22 kHz bins.*
 | Path | |
 | --- | --- |
 | [`platform/`](platform/README.md) | What runs on the SoC: our U-Boot, Linux 6.18 with board patches, a read-only BusyBox root |
-| [`kernel/w1700k_sdr/`](kernel/w1700k_sdr/README.md) | The MT7996 driver (firmware download, the DMA ring, the 10 GbE export, the firmware's command mailbox, the status LED) and its unit-side clients |
+| [`kernel/w1700k_sdr/`](kernel/w1700k_sdr/README.md) | The MT7996 driver (firmware download, the DMA ring, the 10 GbE export, the firmware's command mailbox, the status LED), its unit-side clients and the unit's own web page (`w1700k-web`) |
 | [`firmware/`](firmware/README.md) | Our MT7996 firmware: the ROM patch, the WM (radio bring-up and band set-up, streams, RF control), the WA (packer) and the DSP image (spectrum occupancy) |
 | [`host/w1700k/`](host/w1700k/README.md) | Host control: firmware load, streaming, RF control as firmware commands; `w1700k serve` for the web UI |
 | [`host/stream/`](host/stream/README.md) | `w1700k-stream`, the host's one receiver of the export: the IQ stream in shared memory for every consumer, and the roll-off correction |
@@ -167,7 +181,7 @@ between them, in 1.22 kHz bins.*
 | [`host/soapy/`](host/soapy/README.md) | The SoapySDR module (`driver=w1700k`): the receiver in GNU Radio and other SoapySDR programs |
 | [`init/`](init/README.md) | Installation from stock, updates, recovery, return to stock |
 | [`include/hw/`](include/hw/README.md) | Register reference: every known MT7996, A-die and AN7581 register, as C headers |
-| [`docs/`](docs/) | [Architecture](docs/architecture.md), [the front LED](docs/led.md), [the Bluetooth/Zigbee radio and the GPS receiver](docs/ble-zigbee-and-gps.md), [roadmap](docs/roadmap.md) |
+| [`docs/`](docs/) | [Architecture](docs/architecture.md), [the front LED](docs/led.md), [the Bluetooth/Zigbee radio and the GPS receiver](docs/ble-zigbee-and-gps.md), [the unit's own web page](docs/web.md), [roadmap](docs/roadmap.md) |
 | `tests/`, `tools/` | The test suite and its report page (`tools/test_report.py`), the on-unit sweep of the stream modes (`tools/unit_sweep.py`), a trial of the host's receive settings (`tools/host_rx_trial`), a benchmark of what the host takes in (`tools/host_bench.py`), and the driver and notes for a USB adapter on the stream link ([`tools/r8152-rtl8159`](tools/r8152-rtl8159/README.md)) |
 
 ## Getting started

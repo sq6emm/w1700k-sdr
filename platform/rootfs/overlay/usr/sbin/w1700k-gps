@@ -34,8 +34,9 @@
 # its owner has told to use another.
 #
 # What the receiver says is NMEA 0183: the position, the time, the satellites. Nothing on the
-# unit reads it, stores it or uses it; where a unit is stays with its owner, and goes only
-# where the owner's own ssh session takes it.
+# unit stores it or uses it; where a unit is stays with its owner, and goes only where the
+# owner's own ssh session takes it, or to a browser logged in to the unit's own page, for
+# which w1700k-web reads `link` while that page shows the receiver (docs/web.md).
 set -eu
 LINE=${W1700K_GPS_LINE:-/usr/sbin/w1700k-gps-line}
 CMDLINE=${W1700K_GPS_CMDLINE:-/proc/cmdline}

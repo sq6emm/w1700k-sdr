@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Load our MT7996 firmware set from the unit itself: what `w1700k load` does from a host
+# (host/w1700k/radio.py replace_module and download), for the unit's own web page (w1700k-web).
+#
+#   w1700k-firmware-load
+#
+# The set is in the root, beside its manifest (platform/rootfs/build.py writes both from
+# firmware/build):
+#
+#   rom BASE SIZE SHA256 [SHA256 ...]     the boot ROM the set is written for
+#   image ROLE FILE SHA256 [FLAG]         the containers, in download order
+#
+# In order: any stream is stopped (its pump writes the stop word) and any control client ended,
+# since both hold the device; the driver is reset and replaced by a fresh one; host ownership,
+# RESET_MT, ownership again (the reset revokes it); the radio's ROM is read and held to the
+# one the manifest names; each container is held to its digest and downloaded. Nothing is
+# downloaded onto a ROM the set does not name: its patch redirects ROM instructions and calls
+# ROM routines by address, and on another ROM those addresses hold something else.
+#
+# Nothing here transmits, and nothing is written but the radio's RAM. What went wrong is the
+# last line on standard error.
+set -eu
+DIR=${W1700K_FIRMWARE_DIR:-/usr/share/w1700k/firmware}
+BIN=${W1700K_FIRMWARE_BIN:-/usr/sbin}
+DEVICE=${W1700K_FIRMWARE_DEVICE:-/dev/w1700k-sdr}
+MODULE=${W1700K_FIRMWARE_MODULE:-/lib/modules/w1700k_sdr.ko}
+WORK=${W1700K_FIRMWARE_WORK:-/tmp/w1700k-firmware}
+RMMOD=${W1700K_FIRMWARE_RMMOD:-rmmod}
+INSMOD=${W1700K_FIRMWARE_INSMOD:-insmod}
+ROM_READ=4096
+
+fail() { echo "w1700k-firmware-load: $*" >&2; exit 1; }
+
+manifest=$DIR/manifest
+[ -r "$manifest" ] || fail "no firmware set in $DIR"
+rom=$(sed -n 's/^rom //p' "$manifest")
+[ -n "$rom" ] || fail "the manifest names no ROM"
+grep -q '^image ' "$manifest" || fail "the manifest names no container"
+
+# Every container as the manifest says it is, before anything is touched.
+grep '^image ' "$manifest" | while read -r _ role file digest flag; do
+	[ -r "$DIR/$file" ] || fail "$file is missing from $DIR"
+	[ "$(sha256sum < "$DIR/$file" | cut -d' ' -f1)" = "$digest" ] || fail "$file is not the $role the manifest names"
+done
+
+n=0
+while pids=$(pidof mt7996-stream); do
+	[ $n -lt 10 ] || fail "a running stream did not stop"
+	kill -INT $pids 2>/dev/null || :
+	sleep 1
+	n=$((n + 1))
+done
+pids=$(pidof mt7996-ctl || :)
+if [ -n "$pids" ]; then kill $pids 2>/dev/null || :; sleep 1; fi
+
+# A fresh driver. RESET_MT quiesces DMA before the old module may go; the status LED's program
+# opens the device only for the instant of each change, so an rmmod that meets it is tried again.
+if [ -c "$DEVICE" ]; then
+	"$BIN/mt7996-download" "$DEVICE" --reset > /dev/null || fail "the radio did not reset"
+	n=0
+	until "$RMMOD" w1700k_sdr 2>/dev/null; do
+		[ $n -lt 20 ] || fail "the radio driver is in use and cannot be replaced"
+		sleep 0.1
+		n=$((n + 1))
+	done
+fi
+"$INSMOD" "$MODULE" || fail "the radio driver did not load"
+[ -c "$DEVICE" ] || fail "the radio driver made no device"
+
+"$BIN/mt7996-probe" "$DEVICE" 0x00901000 4 --acquire > /dev/null || fail "host ownership was not granted"
+"$BIN/mt7996-download" "$DEVICE" --reset > /dev/null || fail "RESET_MT failed"
+"$BIN/mt7996-probe" "$DEVICE" 0x00901000 4 --acquire > /dev/null || fail "host ownership was not granted after the reset"
+
+set -- $rom
+base=$(($1)) size=$2
+shift 2
+rm -rf "$WORK"
+mkdir -p "$WORK"
+at=0
+while [ $at -lt "$size" ]; do
+	"$BIN/mt7996-probe" "$DEVICE" "$(printf '0x%08x' $((base + at)))" $ROM_READ --raw "$WORK/part" > /dev/null ||
+		fail "the radio's ROM could not be read at $(printf '0x%08x' $((base + at)))"
+	cat "$WORK/part" >> "$WORK/rom"
+	at=$((at + ROM_READ))
+done
+[ "$(wc -c < "$WORK/rom")" -eq "$size" ] || fail "the radio's ROM was not read whole; nothing was downloaded"
+found=$(sha256sum < "$WORK/rom" | cut -d' ' -f1)
+rm -rf "$WORK"
+known=no
+for digest in "$@"; do
+	[ "$digest" != "$found" ] || known=yes
+done
+[ $known = yes ] ||
+	fail "this radio's ROM is not the one our firmware is written for (it hashes to $found); nothing was downloaded"
+
+grep '^image ' "$manifest" | while read -r _ role file digest flag; do
+	"$BIN/mt7996-download" "$DEVICE" "$DIR/$file" --i-understand $flag > /dev/null || fail "the $role download failed"
+done
+echo "w1700k-firmware-load: loaded"

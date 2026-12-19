@@ -22,6 +22,8 @@ BR2_PACKAGE_BUSYBOX=y
 # never runs them.
 BR2_PACKAGE_LIBUBOOTENV=y
 BR2_PACKAGE_ETHTOOL=y
+# TLS for the unit's own web page (w1700k-web, linked statically against it).
+BR2_PACKAGE_MBEDTLS=y
 BR2_PACKAGE_PCIUTILS=y
 # One deterministic read-only image; platform/bootstrap builds the small
 # initramfs that mounts it.

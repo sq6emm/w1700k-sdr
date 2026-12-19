@@ -21,8 +21,8 @@ starts Dropbear for key-only root logins. Nothing at startup writes NAND.
 | --- | --- | --- |
 | toolchain | `rootfs/build.py toolchain` | Buildroot cross toolchain, packages and host tools in `buildroot/` |
 | linux | `linux/build.py` | `linux/arch/arm64/boot/Image`, `linux/sdr/an7581-w1700k-sdr.dtb` |
-| sdr | `make -C linux module reader` | `kernel/w1700k_sdr/build/`: the module and the four clients |
-| rootfs | `rootfs/build.py image` | `buildroot/images/rootfs.squashfs` with the driver and clients |
+| sdr | `make -C linux module reader` | `kernel/w1700k_sdr/build/`: the module, the clients and `w1700k-web` (linked against the mbedtls the toolchain step built) |
+| rootfs | `rootfs/build.py image` | `buildroot/images/rootfs.squashfs` with the driver, the clients, our MT7996 firmware set (`firmware/build`, for the unit's own page to load) and the page |
 | loader | `loader/build.py` | `images/w1700k-loader.itb` (and `mkimage/`) |
 | images | `images.py` | `images/w1700k-system.itb`, `w1700k-recovery.itb`, `rootfs.squashfs`, `durable-w25n04kv.ubifs`, `durable-w25n04lv.ubifs` |
 | dumper | `dumper/build.py` | `images/w1700k-dumper.itb` |
@@ -336,10 +336,11 @@ uses it, and it is off unless the unit's owner turns it on.
   port is 8N1 without flow control at 921600 baud, the receiver's speed, or
   at 115200, 230400 or 460800 for a receiver its owner has told to use
   another.
-- **Where a unit is stays with its owner.** Nothing on the unit reads what the
-  receiver says, stores it or uses it, and it leaves the unit only through
-  the owner's own ssh session. It is not a trust input: nothing a unit
-  accepts is judged by GPS time or place.
+- **Where a unit is stays with its owner.** Nothing on the unit stores what
+  the receiver says or uses it, and it leaves the unit only through the
+  owner's own ssh session or to a browser logged in to the unit's own page
+  (`w1700k-web` reads it only while such a page shows it; docs/web.md). It is
+  not a trust input: nothing a unit accepts is judged by GPS time or place.
 
 Seen on a unit (hardware 2.1): the receiver sends NMEA 0183 at 921600 baud,
 as the stock firmware's settings say (GGA, GLL, GSA, GSV for four

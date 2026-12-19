@@ -208,9 +208,12 @@ at no other.
 
 ## Privacy and trust
 
-- **Where a unit is stays with its owner.** Nothing on the unit reads, stores or uses what
-  the receiver says, and it leaves the unit only through the owner's own ssh session.
-  Nothing in the host package stores it either.
+- **Where a unit is stays with its owner.** Nothing on the unit stores or uses what the
+  receiver says. It leaves the unit two ways only: through the owner's own ssh session, and
+  to a browser logged in to the unit's own page with the unit's token ([web.md](web.md)),
+  for which `w1700k-web` reads the receiver while that page's GPS panel is open, keeps what
+  it read in memory, and stops when the page goes. Nothing in the host package stores it
+  either.
 - **GPS is not a trust input.** Nothing a unit accepts (an update, a key, a login) is judged
   by GPS time or place, which anyone nearby can transmit.
 

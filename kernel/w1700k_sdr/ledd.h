@@ -168,6 +168,7 @@ struct led_status {
 	int flowing;	/* bytes are leaving the stream port */
 	int reduced;	/* the packing carries fewer than 14 bits a component: the colour breathes */
 	int rate_msps;	/* the captured band's sample rate */
+	int local;	/* the stream is consumed on the unit (its own web page): no port to watch */
 };
 
 static inline struct led_look led_look_for(const struct led_status *s)
@@ -179,9 +180,13 @@ static inline struct led_look led_look_for(const struct led_status *s)
 	static const struct led_look ready = { LED_STEADY, { 120, 1, 0.7f }, 0, 0, 0 };
 	struct led_look stream = { LED_STEADY, { 180, 1, 0.9f }, 0, 0, 0 };
 
+	/* A stream the unit's own web page reads in place leaves by no port: it neither waits for a
+	 * link nor stalls for want of bytes on one. */
+	int link = s->link || s->local, flowing = s->flowing || s->local;
+
 	if (s->streaming && s->ended)
 		return fault;
-	if (!s->link)
+	if (!link)
 		return no_link;
 	if (s->loaded && s->unlocked)
 		return warning;
@@ -195,7 +200,7 @@ static inline struct led_look led_look_for(const struct led_status *s)
 	} else {
 		stream.colour.h = s->rate_msps >= 160 ? 300 : s->rate_msps >= 80 ? 240 : 180;
 	}
-	if (!s->flowing) {
+	if (!flowing) {
 		stream.pattern = LED_BLINK;
 		stream.period = 2.0f;
 		stream.depth = 0.5f;
@@ -224,7 +229,7 @@ static inline void led_parse_state(const char *json, struct led_status *s)
 	char key[24];
 	int band = 0, k;
 
-	s->loaded = s->streaming = s->reduced = s->unlocked = 0;
+	s->loaded = s->streaming = s->reduced = s->unlocked = s->local = 0;
 	s->rate_msps = 0;
 	v = led_json_value(json, "\"loaded\": ");
 	s->loaded = v && !strncmp(v, "true", 4);
@@ -236,6 +241,8 @@ static inline void led_parse_state(const char *json, struct led_status *s)
 		s->streaming = 1;
 		s->reduced = !strncmp(v, "\"split\"", 7) || (v[1] >= '0' && v[1] <= '9');
 	}
+	v = led_json_value(json, "\"local\": ");
+	s->local = s->streaming && v && !strncmp(v, "true", 4);
 	bands = led_json_value(json, "\"bands\": {");
 	snprintf(key, sizeof(key), "\"%d\": {", band);
 	v = led_json_value(led_json_value(bands, key), "\"sample_rate\": ");
