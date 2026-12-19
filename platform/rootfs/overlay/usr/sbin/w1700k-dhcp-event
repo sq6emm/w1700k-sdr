@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# udhcpc's event script for the management port (w1700k-network starts udhcpc with it).
+#
+# A lease puts its address, default route and name servers on MGMT_IF and takes MGMT_ADDRESS
+# away. No lease (none offered at boot, or one lost and not renewed) puts MGMT_ADDRESS back:
+# a cable straight to the host, as installation and recovery use, still reaches the unit there.
+# The address in use is kept in /run/w1700k/mgmt-address for the paperclip key's listener
+# (w1700k-keyslot serve), which is restarted when it changes.
+set -u
+. "${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}"
+STATE=${W1700K_NETWORK_STATE:-/run/w1700k}
+RESOLV=${W1700K_RESOLV:-/run/resolv.conf}
+CURRENT=$STATE/mgmt-address
+LEASED=$STATE/dhcp-address
+mkdir -p "$STATE"
+
+say() { echo "w1700k-dhcp: $*" >&2; }
+
+# The key listener binds the address it was started with; init starts it again when it exits.
+use_address() {
+	[ "$(cat "$CURRENT" 2>/dev/null)" = "${1%/*}" ] && return 0
+	echo "${1%/*}" > "$CURRENT.part" && mv "$CURRENT.part" "$CURRENT"
+	killall w1700k-key 2>/dev/null || :
+}
+
+drop_lease() {
+	[ -s "$LEASED" ] || return 0
+	ip address del "$(cat "$LEASED")" dev "$MGMT_IF" 2>/dev/null || :
+	rm -f "$LEASED"
+	ip route del default dev "$MGMT_IF" 2>/dev/null || :
+	: > "$RESOLV"
+}
+
+fallback() {
+	drop_lease
+	ip address replace "$MGMT_ADDRESS" dev "$MGMT_IF" || say "cannot address $MGMT_IF"
+	use_address "$MGMT_ADDRESS"
+}
+
+case ${1:-} in
+deconfig)
+	# udhcpc starts, or the lease ended or was refused: its address is no longer ours.
+	drop_lease
+	;;
+leasefail)
+	# No lease after a round of asking; udhcpc keeps asking, and a lease replaces this.
+	fallback
+	;;
+bound | renew)
+	new="${ip:?}/${mask:-24}"
+	if [ "$(cat "$LEASED" 2>/dev/null)" != "$new" ]; then
+		drop_lease
+		ip address replace "$new" dev "$MGMT_IF" || { say "cannot put $new on $MGMT_IF"; fallback; exit 0; }
+		echo "$new" > "$LEASED"
+		say "lease $new on $MGMT_IF"
+	fi
+	# MGMT_ADDRESS goes away with a lease: on the network's own subnet it could be someone else's.
+	[ "${MGMT_ADDRESS%/*}" = "$ip" ] || ip address del "$MGMT_ADDRESS" dev "$MGMT_IF" 2>/dev/null || :
+	ip route del default dev "$MGMT_IF" 2>/dev/null || :
+	for gateway in ${router:-}; do
+		ip route add default via "$gateway" dev "$MGMT_IF" && break
+	done
+	{
+		[ -n "${domain:-}" ] && echo "search $domain"
+		for server in ${dns:-}; do echo "nameserver $server"; done
+	} > "$RESOLV.part" && mv "$RESOLV.part" "$RESOLV"
+	use_address "$new"
+	;;
+esac
+exit 0

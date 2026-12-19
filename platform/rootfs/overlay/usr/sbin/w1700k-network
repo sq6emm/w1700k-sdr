@@ -2,12 +2,59 @@
 # SPDX-License-Identifier: MIT
 # Bring up the management and IQ export ports from /etc/w1700k/network.conf.
 set -u
-. /etc/w1700k/network.conf
+. "${W1700K_NETWORK_CONF:-/etc/w1700k/network.conf}"
+NET=${W1700K_NET_DIR:-/sys/class/net}
 failed=0
 fail() { echo "w1700k-network: $*" >&2; failed=1; }
 
+# A MAC address from the unit's factory identity (`lan_mac=`, `wan_mac=`), the key=value window at
+# the start of the read-only `calibration` partition. Without one the driver makes up an address at
+# every boot, and a DHCP server then sees a new machine each time.
+CALIBRATION=${W1700K_CALIBRATION:-}
+factory_mac() {
+	if [ -z "$CALIBRATION" ]; then
+		dev=$(awk -F: '/"calibration"/ { print $1 }' /proc/mtd)
+		[ -n "$dev" ] && CALIBRATION=/dev/${dev}ro
+	fi
+	[ -n "$CALIBRATION" ] || return 1
+	dd if="$CALIBRATION" bs=2048 count=1 2>/dev/null | tr '\377\000' '\n\n' |
+		sed -n "s/^$1=//p" | head -n 1 |
+		grep -iE '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'
+}
+
+# MGMT_MAC / EXPORT_MAC: factory (the default), an address, or none (the driver's).
+set_mac() {	# interface, setting, factory key
+	case $2 in
+	none) return 0 ;;
+	factory)
+		# Not a failure: the port works with a made-up address, it just changes at every boot.
+		mac=$(factory_mac "$3") || {
+			echo "w1700k-network: no $3 in the factory identity; $1 keeps a made-up address" >&2
+			return 0
+		} ;;
+	*) mac=$2 ;;
+	esac
+	ip link set "$1" address "$mac" || fail "cannot set the $1 MAC address to $mac"
+}
+
+# Both 1 GbE ports, the one that is MGMT_IF and the other, carry the factory's lan_mac.
+for port in lan3 lan4; do
+	[ -e "$NET/$port" ] && set_mac "$port" "${MGMT_MAC:-factory}" lan_mac
+done
+set_mac "$EXPORT_IF" "${EXPORT_MAC:-factory}" wan_mac
+
 ip link set "$MGMT_IF" up || fail "cannot bring up $MGMT_IF"
-ip address replace "$MGMT_ADDRESS" dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
+if [ "${MGMT_DHCP:-no}" = yes ]; then
+	# Waits about MGMT_DHCP_WAIT seconds for a lease, then goes on asking in the background;
+	# w1700k-dhcp-event puts MGMT_ADDRESS on the port while no lease is held.
+	tries=$(( (${MGMT_DHCP_WAIT:-10} + 1) / 2 ))
+	mkdir -p /run/w1700k
+	udhcpc -i "$MGMT_IF" -s /usr/sbin/w1700k-dhcp-event -b -t "$tries" -T 2 -A 15 \
+		-x hostname:"$(hostname)" -p /run/w1700k/udhcpc.pid ||
+		fail "udhcpc did not start on $MGMT_IF"
+else
+	ip address replace "$MGMT_ADDRESS" dev "$MGMT_IF" || fail "cannot address $MGMT_IF"
+fi
 
 # The export pump sends 8 KiB slices in single datagrams, so the MTU must be set
 # before the link carries traffic.

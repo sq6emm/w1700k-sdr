@@ -138,7 +138,9 @@ status)
 	;;
 serve)
 	. /etc/w1700k/network.conf
-	/usr/sbin/w1700k-key --listen "${MGMT_ADDRESS%/*}" || :
+	# The management address in use: a DHCP lease's (w1700k-dhcp-event), else MGMT_ADDRESS.
+	address=$(cat /run/w1700k/mgmt-address 2>/dev/null) || address=
+	/usr/sbin/w1700k-key --listen "${address:-${MGMT_ADDRESS%/*}}" || :
 	sleep 5		# init starts it again; not in a tight loop if it cannot run
 	;;
 *)
