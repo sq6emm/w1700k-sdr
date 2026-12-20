@@ -2386,12 +2386,26 @@ static struct {
 
 static void *txs_pusher(void *arg)
 {
+	double first = 0;
+	int started = 0;
+
 	(void)arg;
 	while (!__atomic_load_n(&txq.stop, __ATOMIC_ACQUIRE)) {
 		uint32_t w = __atomic_load_n(&txq.w, __ATOMIC_ACQUIRE), r = txq.r, at = r % TXS_RING_BYTES, n = w - r;
 		struct w1700k_sdr_push q = { .chunk = TXS_SLOT, .timeout_ms = 20 };
 
 		n -= n % TXS_SLOT;
+		/* the player starts with every slot full (or 0.1 s after the first bytes, for a short
+		 * stream), not on one it would play before the next has come */
+		if (!started && n) {
+			if (!first)
+				first = now();
+			if (n < TXS_NSLOTS * TXS_SLOT && now() - first < 0.1) {
+				nap(0.0002);
+				continue;
+			}
+			started = 1;
+		}
 		if (n > TXS_RING_BYTES - at)
 			n = TXS_RING_BYTES - at;
 		if (n > W1700K_SDR_PUSH_MAX)
@@ -2440,6 +2454,7 @@ static int tx_stream(const char *json, char *err, size_t len)
 	pthread_t pusher;
 	int have_pusher = 0;
 	double rate = 8e6, skew_ns = 56, timeout_s = 3, v, t_last, t_report = 0, t_poll = 0, t_start;
+	uint32_t under_seen = 0;	/* the player's count at the last poll: an underrun once data came after it */
 	unsigned port = 5555, period, i, k;
 	int cs16 = 0, fd = -1, ok = 0, band, chain, verified;
 	char fmt[8] = "", why[96] = "";
@@ -2699,6 +2714,8 @@ static int tx_stream(const char *json, char *err, size_t len)
 			}
 			t_last = now();
 			pthread_mutex_lock(&tx.lock);
+			if (t_last > t_poll + 0.05)	/* data after the poll: what it counted was real */
+				tx.st_under = under_seen;
 			tx.st_rx += (uint64_t)n;
 			if (!tx.st_from[0])
 				snprintf(tx.st_from, sizeof(tx.st_from), "%s:%u", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
@@ -2717,12 +2734,11 @@ static int tx_stream(const char *json, char *err, size_t len)
 				 res[2];
 
 			t_poll = t;
-			if (!tx_program((const uint32_t (*)[4])r, 2, res, err, len) && t - t_last < 0.5) {
-				/* while data comes: the wait after the sender stops is no underrun */
+			if (!tx_program((const uint32_t (*)[4])r, 2, res, err, len)) {
 				pthread_mutex_lock(&tx.lock);
-				tx.st_under = res[0];
 				tx.st_played = res[1];
 				pthread_mutex_unlock(&tx.lock);
+				under_seen = res[0];
 			}
 		}
 		if (from.sin_port && t - t_report > 0.05) {

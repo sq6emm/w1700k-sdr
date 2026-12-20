@@ -367,6 +367,13 @@ static void bench(void)
 		}
 		k = 0;
 		W(OCC_TXS_UNDER) = 0;
+		/* Start with the slots all but full, or 10 ms after the first (a short stream): the host's
+		 * packets now and then come 2.4 ms late, and from one slot the player would starve. */
+		while (!W(OCC_TXS_STOP) && W(OCC_TXS_FILLED) == p)
+			;
+		at = cycles();
+		while (!W(OCC_TXS_STOP) && W(OCC_TXS_FILLED) - p < slots - 1u && (int32_t)(cycles() - at) < 6400000)
+			;
 		t0 = cycles();
 		at = t0;
 		while (!W(OCC_TXS_STOP)) {
