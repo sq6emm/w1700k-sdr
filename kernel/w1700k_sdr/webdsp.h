@@ -624,16 +624,17 @@ static inline int webdsp_fir_push(struct webdsp_fir *f, float re, float im, floa
 
 /* ---- the demodulators ---- */
 
-enum webdsp_mode { WEBDSP_AM, WEBDSP_NFM, WEBDSP_WFM, WEBDSP_USB, WEBDSP_LSB, WEBDSP_MODES };
+enum webdsp_mode { WEBDSP_AM, WEBDSP_NFM, WEBDSP_WFM, WEBDSP_USB, WEBDSP_LSB, WEBDSP_CW, WEBDSP_MODES };
 #define WEBDSP_AUDIO_HZ 31250U
 #define WEBDSP_NARROW_DECIM (DDC_OUT_HZ / WEBDSP_AUDIO_HZ)	/* 20 */
 #define WEBDSP_WFM_HZ (DDC_OUT_HZ / 2)				/* the discriminator's rate */
 #define WEBDSP_SSB_LOW_HZ 300.0
+#define WEBDSP_CW_PITCH_HZ 700.0	/* CW: a carrier on the frequency is heard as this tone */
 #define WEBDSP_AGC_TARGET 0.35f
 
 static inline const char *webdsp_mode_name(int mode)
 {
-	static const char *const names[] = { "am", "nfm", "wfm", "usb", "lsb" };
+	static const char *const names[] = { "am", "nfm", "wfm", "usb", "lsb", "cw" };
 
 	return mode >= 0 && mode < WEBDSP_MODES ? names[mode] : "?";
 }
@@ -651,9 +652,9 @@ static inline int webdsp_mode_of(const char *name)
 /* A mode's bandwidth in Hz: what is asked for held to what the mode takes, 0 for its usual. */
 static inline double webdsp_mode_bandwidth(int mode, double asked)
 {
-	static const double usual[] = { 10000, 12500, 200000, 2400, 2400 };
-	static const double least[] = { 2000, 5000, 100000, 500, 500 };
-	static const double most[] = { 20000, 20000, 220000, 6000, 6000 };
+	static const double usual[] = { 10000, 12500, 200000, 2400, 2400, 500 };
+	static const double least[] = { 2000, 5000, 100000, 500, 500, 200 };
+	static const double most[] = { 20000, 20000, 220000, 6000, 6000, 2000 };
 
 	if (mode < 0 || mode >= WEBDSP_MODES)
 		return 0;
@@ -685,10 +686,12 @@ static inline void webdsp_demod_free(struct webdsp_demod *d)
 	memset(d, 0, sizeof(*d));
 }
 
-/* rest_hz: what is left to shift, signed, within the first step's grid. */
+/* rest_hz: what is left to shift, signed, within the first step's grid. CW shifts the channel
+ * WEBDSP_CW_PITCH_HZ less, so its carrier lands on the pitch, which its filter is centred on;
+ * the real part of that is the tone heard. */
 static inline int webdsp_demod_init(struct webdsp_demod *d, int mode, double bandwidth, double rest_hz)
 {
-	double w = -2 * WEBDSP_PI * rest_hz / DDC_OUT_HZ, half;
+	double w = -2 * WEBDSP_PI * (rest_hz - (mode == WEBDSP_CW ? WEBDSP_CW_PITCH_HZ : 0)) / DDC_OUT_HZ, half;
 	int bad;
 
 	memset(d, 0, sizeof(*d));
@@ -710,10 +713,13 @@ static inline int webdsp_demod_init(struct webdsp_demod *d, int mode, double ban
 	} else {
 		/* to the audio rate with +-10.5 kHz kept, then the mode's own filter there */
 		double shift = mode == WEBDSP_USB ? WEBDSP_SSB_LOW_HZ + half
-			     : mode == WEBDSP_LSB ? -(WEBDSP_SSB_LOW_HZ + half) : 0;
+			     : mode == WEBDSP_LSB ? -(WEBDSP_SSB_LOW_HZ + half)
+			     : mode == WEBDSP_CW ? WEBDSP_CW_PITCH_HZ : 0;
+		/* CW's narrow filter takes a longer one to keep its edges steep (about 150 Hz) */
+		unsigned taps = mode == WEBDSP_CW ? 769 : 257;
 
 		bad = webdsp_fir_init(&d->first, 241, 15000.0 / DDC_OUT_HZ, 7.0, 0, WEBDSP_NARROW_DECIM) ||
-		      webdsp_fir_init(&d->second, 257, half / WEBDSP_AUDIO_HZ, 6.0, shift / WEBDSP_AUDIO_HZ, 1);
+		      webdsp_fir_init(&d->second, taps, half / WEBDSP_AUDIO_HZ, 6.0, shift / WEBDSP_AUDIO_HZ, 1);
 		d->deemph_a = (float)(1 - exp(-2 * WEBDSP_PI * 3400.0 / WEBDSP_AUDIO_HZ));
 	}
 	if (bad) {

@@ -100,6 +100,15 @@ class WebDsp(unittest.TestCase):
         self.assertGreater(lsb['probe'][1500], 0.2)
         self.assertLess(lsb['probe'][1000], lsb['probe'][1500] / 300)
 
+    def test_cw_hears_a_carrier_on_the_frequency_as_its_pitch_and_keeps_its_neighbours_out(self):
+        got = self.demod('cw', 40, 3000000, 0.3, 'tone:3000000:0.1', 'probe:700', 'probe:1300')
+        self.assertGreater(got['probe'][700], 0.2, 'the carrier as a 700 Hz tone')
+        near = self.demod('cw', 40, 3000000, 0.3, 'tone:3000000:0.1', 'tone:3000600:0.1', 'probe:700',
+                          'probe:1300')
+        self.assertLess(near['probe'][1300], near['probe'][700] / 100, 'a carrier 600 Hz up is 40 dB down')
+        below = self.demod('cw', 40, 3000000, 0.3, 'tone:3000000:0.1', 'tone:2998600:0.1', 'probe:700', 'probe:2100')
+        self.assertLess(below['probe'][2100], below['probe'][700] / 300, 'its image, 1.4 kHz down, 50 dB down')
+
     def test_every_sample_rate_leaves_at_the_same_rate(self):
         for rate in (80, 160, 320):
             with self.subTest(rate=rate):

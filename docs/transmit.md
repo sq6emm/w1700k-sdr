@@ -112,8 +112,10 @@ necessarily power.
 ## On the page
 
 The **Transmitter** panel: a mode (CW, USB, LSB, AM, FM, tone, 2-tone, I/Q), the TX frequency
-(the receiver's centre plus an offset of up to ±20 kHz; a frequency further away retunes the
-receiver, which is also the transmitter's LO), power, microphone gain, FM deviation, the tone.
+(the receiver's centre plus an offset of up to ±20 kHz, 5 kHz to start with; a frequency further
+away retunes the receiver, which shares its synthesizer with the transmitter, to **Keep off the
+centre** (5 kHz) below it, so the signal stays off the receiver's DC spike and the carrier's
+remainder; 0 puts it on the centre; the images of a 5 kHz offset are about 38 dB down), power, microphone gain, FM deviation, the tone.
 **Transmit** keys and starts the microphone (the browser asks for it; the page is https). In CW,
 **Transmit** keys the chain and the key button (or the ` key held) keys the carrier, with a local
 sidetone; the keyer sends text at a speed, once or as a beacon. In I/Q, a WAV file (stereo, 16-bit,

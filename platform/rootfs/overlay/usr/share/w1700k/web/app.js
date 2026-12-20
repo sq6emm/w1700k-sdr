@@ -472,7 +472,7 @@ function onAudio(buf) {
   src.start(playAt);
   playAt += n / rate;
 }
-function defaultBandwidth(mode) { return { am: 10000, nfm: 12500, wfm: 200000, usb: 2800, lsb: 2800 }[mode] || 0; }
+function defaultBandwidth(mode) { return { am: 10000, nfm: 12500, wfm: 200000, usb: 2800, lsb: 2800, cw: 500 }[mode] || 0; }
 async function setDemod(change) {
   const next = Object.assign({ mode: demod.mode, hz: demod.hz, bandwidth: demod.bandwidth }, change);
   if (!next.hz && band) next.hz = band.lo_hz + band.sample_rate / 8;

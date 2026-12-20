@@ -299,10 +299,12 @@ $('txfreq').addEventListener('change', () => {
     $('txoffset').value = f - lo;
     txChanged();
   } else {
-    // out of the offset's reach: the receiver (and so the transmitter's LO) moves there
-    $('txoffset').value = 0;
+    // out of the offset's reach: the receiver (and so the transmitter's LO, one synthesizer) moves
+    // near it, the signal kept off its centre (the DC spike) by the keep-off offset
+    const keep = Math.max(-15000, Math.min(15000, Math.round(+$('txkeepoff').value || 0)));
+    $('txoffset').value = keep;
     if (txs.keyed) log('Transmitter: retuning the radio unkeys it', true);
-    tune(f).then(() => { txChanged(); });
+    tune(f - keep).then(() => { txChanged(); });
   }
 });
 $('txfile').addEventListener('change', async () => {

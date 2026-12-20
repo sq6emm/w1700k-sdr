@@ -2,7 +2,7 @@
 
 A W1700K with this root serves a page of its own, over HTTPS on port 443: the receiver's
 controls, a spectrum and waterfall of the whole captured band on every band, a demodulator
-(AM, narrow and wide FM, USB, LSB) whose audio plays in the browser, the GPS receiver and the
+(AM, narrow and wide FM, USB, LSB, CW) whose audio plays in the browser, the GPS receiver and the
 Bluetooth/Zigbee radio. Nothing but the unit and a browser is needed: no host program, no
 10 GbE link. The radio is loaded, tuned and streamed by the unit itself, and every number on
 the page is worked out on the unit's four A53 cores.
@@ -49,7 +49,7 @@ passing identity for that boot.
 | --- | --- |
 | Receiver | Load radio (our firmware set, from the root, onto the unit's own ROM and calibration: about 2 s), Start/Stop, band 2.4/5/6 GHz, centre frequency, sample rate 40/80/160/320 Msps, AGC or LNA/LPF by hand, analog filter |
 | Spectrum and waterfall | the whole captured band, mean and peak, 1024 to 8192 points, 5 to 30 frames a second; wheel zooms, drag pans, double click centres the receiver there |
-| Demodulator | click the spectrum to listen there: AM, NFM, WFM, USB, LSB, its bandwidth, audio at 31,250 Hz in the browser |
+| Demodulator | click the spectrum to listen there: AM, NFM, WFM, USB, LSB, CW (a carrier on the frequency heard at 700 Hz; 200-2000 Hz wide, 500 usual), its bandwidth, audio at 31,250 Hz in the browser |
 | GPS | on/off (kept), then position, time, fix, satellites as a sky plot and signal bars |
 | Bluetooth/Zigbee radio | on/off (kept), Identify (what firmware the EFR32 runs) |
 | Occupancy | one second of the radio's own occupancy measurement around the centre |
@@ -144,7 +144,7 @@ GET  /ws                             WebSocket: the same commands as text (an "i
 | `gain` `{agc}` or `{lna, lpf}` | AGC, or LNA index 0..4 and LPF index 0..9 |
 | `filter` `{mhz}` | 20, 40, 80, 160 or 320; 0: follow the sample rate again |
 | `spectrum` `{fft, fps}` | 1024..8192 points, 1..30 frames a second |
-| `demod` `{on, mode, hz, bandwidth}` | `am`, `nfm`, `wfm`, `usb`, `lsb` at `hz` (absolute) |
+| `demod` `{on, mode, hz, bandwidth}` | `am`, `nfm`, `wfm`, `usb`, `lsb`, `cw` at `hz` (absolute) |
 | `watch` `{spectrum, audio, gps}` | which frames and events this WebSocket wants |
 | `occupancy` `{seconds, per_second, threshold_db}` | the radio's occupancy report |
 | `parts` | the GPS receiver's and the EFR32's switches |
