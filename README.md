@@ -1,6 +1,7 @@
 # W1700K SDR
 
-Turns a Gemtek W1700K Wi-Fi 7 router into a wideband software-defined receiver.
+Turns a Gemtek W1700K Wi-Fi 7 router into a wideband software-defined receiver,
+with an experimental narrowband transmitter for licensed radio amateurs.
 The router's MediaTek MT7996 radio captures raw 14-bit IQ at up to 320 Msps,
 its Airoha AN7581 SoC streams it over 10 GbE, and a Linux host shows it as a
 live spectrum and waterfall in the browser, with the receiver's controls next
@@ -38,12 +39,27 @@ register against a trace of MediaTek's own firmware, and takes its commands
 The unit also serves a page of its own at `https://UNIT/` (self-signed
 certificate; open to the LAN, a token with `--login`, docs/web.md): the receiver's
 controls, a spectrum and waterfall of the whole captured band on each of the
-three bands, an AM/FM/SSB demodulator with audio in the browser, the GPS
-receiver and the Bluetooth/Zigbee radio. Everything is worked out on the
+three bands, an AM/FM/SSB/CW demodulator with audio in the browser, a
+transmitter (below), the GPS receiver and the Bluetooth/Zigbee radio. Everything is worked out on the
 unit's own four cores, with no host and no 10 GbE link: the demodulator uses
 every sample up to 160 Msps (58 to 70 % of them at 320, the gaps counted and
 shown), and the spectrum is 5 to 30 looks a second at the band rather than
 every sample. See [docs/web.md](docs/web.md).
+
+### The transmitter (experimental)
+
+The same page transmits from chain 1 of the band the receiver is on (2.4 GHz
+on the MT7976, 5 and 6 GHz on the MT7977s): CW from a key or a text keyer,
+USB, LSB, AM and FM from the browser's microphone, a tone, two tones, and I/Q
+from a WAV file, at the receiver's centre ±20 kHz (the transmitter shares its
+synthesizer; a frequency further away retunes it, keeping the signal 5 kHz off
+the receiver's centre). Our WM plays 48 kHz I/Q into the chain's TX LO words,
+used as an I/Q DAC; the unit checks with its own receiver that the chain
+transmits and nulls the carrier (-35 to -41 dBc); power is set from 0 to
+-60 dB (the PA in about 2 dB steps to -22 dB, then digitally). Where it may transmit is `/etc/w1700k/transmit`; this
+build ships it open everywhere, for the experiments. The output power in dBm
+is not measured yet. Only into a dummy load, or an antenna your licence covers.
+See [docs/transmit.md](docs/transmit.md).
 
 ## Links slower than 10 GbE
 
@@ -147,8 +163,8 @@ host/bin/w1700k efr32 pty --name ~/w1700k-efr32
 ```
 
 Where the unit is, is yours to know: nothing stores what the receiver says, and
-the unit reads it only while a page you logged in to shows it. What you send through the radio's port can make the unit transmit at
-2.4 GHz; nothing in this repository does.
+the unit reads it only while a page open in a browser shows it. What you send through the radio's port can make the unit transmit at
+2.4 GHz; in this repository only the unit's own page does, when you key it.
 
 ## Screenshots
 
@@ -336,11 +352,14 @@ the most CPU, in `tests/build/host-bench.txt` and `.json`. With
 
 ## Read before use
 
-- **Our firmware is receive-only.** It runs none of MediaTek's transmit
-  calibrations and keeps the MAC's transmit path disabled; a gapless watch at
-  5250 MHz saw nothing during a load, where MediaTek's firmware transmits a
-  full-power burst. Still, do not cable an antenna port straight into a
-  sensitive instrument without an attenuator.
+- **Our firmware transmits only when the page keys it.** It runs none of
+  MediaTek's transmit calibrations and keeps the MAC's transmit path disabled;
+  a gapless watch at 5250 MHz saw nothing during a load, where MediaTek's
+  firmware transmits a full-power burst. Its guard refuses the transmit
+  blocks' registers unless the page's keying unlocks them ('TXUN'), and the
+  page transmits only inside `/etc/w1700k/transmit` (open in this build:
+  narrow it to what your licence allows). Do not cable an antenna port straight
+  into a sensitive instrument without an attenuator.
 - **Our ROM patch writes no eFuse.** MediaTek's ROM patches since 2025
   permanently program one eFuse gate bit on their first run (also with
   MediaTek's own driver); a unit that ever ran one has that bit set.
