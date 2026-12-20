@@ -127,18 +127,19 @@
       <div class="tx-iq">
         <label class="field"><span>I/Q file (WAV, stereo 16-bit, 48 kHz)</span><input id="txfile" type="file" accept=".wav,audio/wav"></label>
         <label><input id="txloop" type="checkbox" checked> loop</label>
-        <label class="row" title="2.4 GHz only: UDP datagrams of I/Q to the unit, played by DSP core 0 at up to 8 MS/s (tools/txstream/send.py sends a file, paced)"><input id="netiq" type="checkbox"> from the network (UDP), not a file</label>
+        <label class="row" title="2.4 GHz only: UDP datagrams of I/Q to the unit, played by DSP core 0 at up to 8 MS/s, 11.85 MS/s banked (tools/txstream/send.py sends a file, paced)"><input id="netiq" type="checkbox"> from the network (UDP), not a file</label>
         <div class="tx-netiq">
           <label class="field"><span>Rate</span><select id="netrate">
             <option value="1000000">1 MS/s</option><option value="2000000">2 MS/s</option>
             <option value="4000000">4 MS/s</option><option value="6400000">6.4 MS/s</option>
-            <option value="8000000" selected>8 MS/s</option></select></label>
+            <option value="8000000" selected>8 MS/s</option><option value="10000000">10 MS/s (banked)</option>
+            <option value="11428571">11.43 MS/s (banked)</option><option value="11851852">11.85 MS/s (banked)</option></select></label>
           <label class="field"><span>UDP port</span><input id="netport" type="number" value="5555" min="1024" max="65535"></label>
           <label class="field"><span>Format</span><select id="netfmt">
             <option value="cs8">cs8 (signed bytes I, Q)</option><option value="cs16">cs16 (16-bit little-endian)</option></select></label>
           <label class="field" title="the DSP writes Q this long after I: the unit delays I against Q by it, which keeps the mirror ~35 dB down (0: as sent)"><span>I/Q skew (ns)</span>
             <input id="netskew" type="number" value="56" min="0" max="500"></label>
-          <p class="hint">Transmit keys 2.4 GHz, checks the chain, then plays what arrives at the port, centred on the RX frequency (put your signal off DC). It unkeys 3 s after the data stops. <code>send.py UNIT FILE --rate 8e6 --loop</code> sends a file.</p>
+          <p class="hint">Transmit keys 2.4 GHz, checks the chain, then plays what arrives at the port, centred on the RX frequency (put your signal off DC). It unkeys 3 s after the data stops. Past 8 MS/s the unit plays banked (the skew does not apply); with the receiver running, the top rate may starve for a few ms now and then. <code>send.py UNIT FILE --rate 8e6 --loop</code> sends a file.</p>
         </div>
       </div>
       <div class="tx-hell">

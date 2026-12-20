@@ -89,6 +89,10 @@
 #define DSP_B_MODE 0x7cU
 #define DSP_B_VALUE2 0x84U
 #define DSP_B_STREAM 4U
+#define DSP_B_STREAM_BANKED 5U		/* OCC_BENCH_STREAM_BANKED: a write and a half a sample */
+#define DSP_TXS_SEL 0x14U		/* its 8 selector words */
+#define DSP_TXS_BANK 0x34U		/* its banks' I word addresses */
+#define TXS_BANKED_MAX 11.86e6		/* 54 cycles a sample: three 56 ns writes for two samples [measured] */
 #define DSP_TXS_FILLED 0xa0U
 #define DSP_TXS_PLAYED 0xa4U
 #define DSP_TXS_STOP 0xa8U

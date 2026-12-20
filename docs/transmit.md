@@ -232,6 +232,55 @@ radio's clock is not the sender's). The unit answers every 50 ms with a datagram
 1, `u64` bytes taken in, `u64` bytes into the radio, `u32` bytes waiting on the unit, `u32`
 samples the radio was starved, `u32` datagrams the socket lost, `u32` the rate.
 
+## Banked: 11.85 MS/s [measured, 2026-12-20]
+
+Past 8 MS/s `txstream` plays **banked** (`"banked":true`, the default above 8 MS/s; the page's
+10 / 11.43 / 11.85 MS/s): three PHY writes for two samples instead of two for one.
+
+- **The TX LO-leakage words are a table.** Each of the 8 I words (RFINTF +0x660..+0x67c) and 8 Q
+  words (+0x680..+0x69c) holds a byte per TX gain step (step k: word k / 4, byte k % 4), and the
+  chain adds the byte of the step that RFINTF +0x250 [26:20] selects. That field is looked up in
+  the BN +0xfc30 table (a byte a code: the step; on band 0 code 0x00 -> 13, 0x24 -> 9, 0x28 -> 15,
+  0x29 -> 14, 0x2a -> 4, 0x3e -> 0 ...), all 19 codes tried matching it [measured: a ramp in the
+  words, the code stepped, the receiver's DC]. The level does not depend on the code (the PA's own
+  gain is the A-die's 0x200): +0x250 is a pure selector. This is why any one word "set the level"
+  earlier: the keyed code 0x3e selects step 0, in word 0.
+- **Two banks.** Words 2 and 3 (steps 8..11, 12..15) take turns: while one plays, a step a sample
+  (one +0x250 write each), the other takes the next four samples' I bytes and Q bytes in one write
+  each. 1.5 writes a sample, 56 ns each: 640 MHz / 54 = 11.85 MS/s. The DSP toggling +0x250 at
+  full speed switches it as fast as it switches a word [measured: 16.5 M writes/s either way].
+  I and Q change together, so there is no skew to make up: the mirror is 35 dB down unaided
+  (2.4 MHz-scaled tone at 0.3 fs, at 8, 10, 11.43 and 11.85 MS/s alike, -31 dBFS on the receiver).
+- **Limits.** 54 cycles a sample leaves the loop almost no slack: with the receiver streaming,
+  about half the four-sample groups end a few cycles late and once in a minute or so a host packet
+  comes late enough to starve the 16 slots (2.76 ms at 11.85 MS/s; ~10 ms short in 60 s, 1.4 GB
+  sent, none lost); with the receiver stopped none of either [measured, 60 s runs]. A stall past
+  four samples drops the time owed (OCC_BENCH_LAST counts these) rather than play the samples it
+  owes at once. 12.3 MS/s and above fall apart. The server restores +0x250 and the two banks'
+  words when the stream ends.
+
+## Other wide sources [measured, 2026-12-20]
+
+- **The analog chain is wide.** An 8 MS/s complex square wave's harmonics reach the receiver out
+  to +-145 MHz; they follow 1/k to +-105 MHz and then the receiver's own roll-off: band 0's TX
+  path passes at least +-110 MHz. What limits the bandwidth is how samples reach the DAC.
+- **The PHY's tone generator.** Continuous and 8 dB above the TX LO-leakage carrier, on band 0
+  chain 1 with: BN +0xfd00 [31] = 0; WF_COMM +0xd4d0 = 1 << (24 + chain) | 0x101f1f01, +0xd4d8 =
+  0x101f1f00; BN +0xfc04 = 0x100 | chain << 10 (the chain select the stock tone sequence leaves
+  out); BN +0xfc00 = W, +0xfc08 = 0, +0xfc0c = 0x3420; BN +0x4 = +0x8 = 0x1b600000 (0x02000000 at
+  rest: zeroing them wedges the receiver until a reload); BN +0xfc20 = 1; +0xfc0c pulse 0x3421 /
+  0x3420; +0xfc00 = W | 1 << 30; chain +0xd008 [7:6] = 3. W = 0x82000000 | step << 16 | bin << 8:
+  f = bin x 0.625 MHz x 2^step (step 4: 10 MHz, out to +-150 MHz; step 3: 5 MHz), below the LO
+  as 0x60 - bin; [21] two tones at +-f, [26] a comb. The tone is a square complex one (-3f at
+  -11 dB, +5f). No amplitude field (+0xfc08 and +0xfd34 change nothing). One +0xfc00 write retunes
+  it. Not wired into the server. Beware: on 2.4 GHz Bluetooth and Wi-Fi around look like random
+  tones; a real one is there 100 % of the time.
+- **No arbitrary-sample path beyond these.** No block that plays a sample buffer into the DAC was
+  found (the stock WM, TESTMODE and mt_wifi.ko have frame, continuous-TX, tone and capture only),
+  and DSP cores 1 and 2 reach no PHY. The continuous-TX frame generator gave only a ~27 MHz
+  block on band 0 (its band set to 20 MHz); writing the band word BN +0x1000 [27:24] reconfigures
+  the receive path too.
+
 ## On the page
 
 The **Transmitter** panel: a mode (CW, USB, LSB, AM, FM, tone, 2-tone, I/Q), the TX frequency

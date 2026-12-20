@@ -2169,6 +2169,10 @@ static int tx_command(const char *json, char *err, size_t len)
 		tx_unkey(why);
 		return 0;
 	}
+	/* another MT7977 than the receiver's (the receiver on 5/6 GHz watches it): unchecked, since
+	 * the check measures with the transmitting band's own receiver */
+	if (!tx_keyed() && wh_json_number(json, "band", &v) == 1 && v >= 1 && v <= 2 && R.band >= 1 && (int)v != R.band)
+		band = (int)v;
 	pthread_mutex_lock(&tx.lock);
 	offset = tx.m.offset_hz;
 	if (wh_json_number(json, "offset", &v) == 1 && fabs(v) <= 20000)
@@ -2268,7 +2272,7 @@ static int tx_command(const char *json, char *err, size_t len)
 		tx.owner_gen = worker_gen;
 		tx.why[0] = 0;
 		pthread_mutex_unlock(&tx.lock);
-		v = tx_verify(band, tx.chain, off_i, off_q, have_off);
+		v = band == R.band ? tx_verify(band, tx.chain, off_i, off_q, have_off) : 0;
 		if (v < 0) {
 			tx_unkey("the chain did not start transmitting");
 			snprintf(err, len, "the chain did not start transmitting after %d tries", TX_CHECK_TRIES);
@@ -2438,8 +2442,12 @@ struct txs_report {
 };
 
 /*
- * {"op":"txstream","on":true,"rate","port","format","skew_ns","timeout_s"}: I/Q from the network,
- * at up to ~8 MS/s, on band 0 (2.4 GHz), while keyed (op tx, mode tone) and checked. UDP
+ * {"op":"txstream","on":true,"rate","port","format","skew_ns","banked","timeout_s"}: I/Q from the
+ * network, at up to 8 MS/s, or 11.85 MS/s banked, on band 0 (2.4 GHz), while keyed (op tx, mode
+ * tone) and checked. Banked (the default past 8 MS/s; OCC_BENCH_STREAM_BANKED): the core writes
+ * the next four samples' I and Q into the TX LO-leakage words of steps not playing, a word each, and
+ * steps the TX gain step selector (RFINTF +0x250 [26:20]) a sample at a time: three writes for two
+ * samples, I and Q changing at once (no skew to make up). UDP
  * datagrams to `port` (5555) carry I/Q pairs, `format` "cs8" (signed bytes, I first) or "cs16"
  * (little-endian 16-bit, scaled to 8). The unit delays Q against I by -skew_ns (56: the DSP writes
  * the Q word that much after the I word) with a fractional-delay filter, pushes the bytes through
@@ -2456,7 +2464,9 @@ static int tx_stream(const char *json, char *err, size_t len)
 	double rate = 8e6, skew_ns = 56, timeout_s = 3, v, t_last, t_report = 0, t_poll = 0, t_start;
 	uint32_t under_seen = 0;	/* the player's count at the last poll: an underrun once data came after it */
 	unsigned port = 5555, period, i, k;
-	int cs16 = 0, fd = -1, ok = 0, band, chain, verified;
+	int cs16 = 0, fd = -1, ok = 0, band, chain, verified, banked = 0, flag;
+	uint32_t bank_saved[5] = { 0 };	/* banked: +0x250, the banks' I and Q words, put back at the end */
+	int bank_have = 0;
 	char fmt[8] = "", why[96] = "";
 	float d;
 	int16_t h[8];
@@ -2474,8 +2484,14 @@ static int tx_stream(const char *json, char *err, size_t len)
 		timeout_s = v;
 	if (wh_json(json, "format", fmt, sizeof(fmt)) == 's')
 		cs16 = !strcmp(fmt, "cs16");
-	if (!(rate >= 10e3 && rate <= 8e6)) {
-		snprintf(err, len, "rate 10 kS/s..8 MS/s (two DAC writes a sample, 56 ns each: 8 MS/s measured)");
+	banked = rate > 8e6;	/* past 8 MS/s only banked */
+	if (wh_json_bool(json, "banked", &flag) == 1)
+		banked = flag;
+	if (banked)
+		skew_ns = 0;	/* the step selector changes I and Q at once */
+	if (!(rate >= 10e3 && rate <= (banked ? TXS_BANKED_MAX : 8e6))) {
+		snprintf(err, len, banked ? "rate 10 kS/s..11.85 MS/s banked (three 56 ns writes for two samples)"
+				   : "rate 10 kS/s..8 MS/s (two DAC writes a sample, 56 ns each: 8 MS/s measured)");
 		return -1;
 	}
 	period = (unsigned)lrint(DSP_HZ / rate);
@@ -2617,15 +2633,63 @@ static int tx_stream(const char *json, char *err, size_t len)
 			if (tx_program((const uint32_t (*)[4])tab, TXS_NSLOTS, NULL, why, sizeof(why)))
 				goto fail;
 		}
+		if (banked) {
+			/* the banks: TX LO-leakage words 2 and 3 (steps 8..11, 12..15); each step's code for
+			 * +0x250 [26:20] from the BN +0xfc30 table (a byte a code: the step it selects) */
+			uint32_t r[16 + 5][4], v[16 + 5], sel[8][4], bk[2][4], base;
+			const uint32_t a250 = webtx_rfintf(band, chain, 0x250);
+			const uint32_t addr[5] = { a250, webtx_rfintf(band, chain, 0x668), webtx_rfintf(band, chain, 0x66c),
+						   webtx_rfintf(band, chain, 0x688), webtx_rfintf(band, chain, 0x68c) };
+
+			for (k = 0; k < 16; k++) {
+				r[k][0] = WR_C_R32;
+				r[k][1] = webtx_bn(band, 0xfc30 + 4 * k);
+				r[k][2] = r[k][3] = 0;
+			}
+			for (k = 0; k < 5; k++) {
+				r[16 + k][0] = WR_C_R32;
+				r[16 + k][1] = addr[k];
+				r[16 + k][2] = r[16 + k][3] = 0;
+			}
+			if (tx_program((const uint32_t (*)[4])r, 21, v, why, sizeof(why)))
+				goto fail;
+			memcpy(bank_saved, v + 16, sizeof(bank_saved));
+			bank_have = 1;
+			base = bank_saved[0] & ~0x07f00000U;
+			for (k = 0; k < 8; k++) {
+				unsigned c;
+
+				for (c = 0; c < 64; c++)
+					if ((v[c / 4] >> (8 * (c % 4)) & 0x1f) == 8 + k)
+						break;
+				if (c == 64) {
+					snprintf(why, sizeof(why), "no +0x250 code selects TX step %u (BN +0xfc30 table)", 8 + k);
+					goto fail;
+				}
+				sel[k][0] = WR_C_W32;
+				sel[k][1] = DSP0 + DSP_TXS_SEL + 4 * k;
+				sel[k][2] = base | c << 20;
+				sel[k][3] = 0;
+			}
+			for (k = 0; k < 2; k++) {
+				bk[k][0] = WR_C_W32;
+				bk[k][1] = DSP0 + DSP_TXS_BANK + 4 * k;
+				bk[k][2] = addr[1 + k];
+				bk[k][3] = 0;
+			}
+			if (tx_program((const uint32_t (*)[4])sel, 8, NULL, why, sizeof(why)) ||
+			    tx_program((const uint32_t (*)[4])bk, 2, NULL, why, sizeof(why)))
+				goto fail;
+		}
 		{
 			uint32_t ops[][4] = {
 				{ WR_C_W32, DSP0 + DSP_TXS_SLOTS, TXS_NSLOTS, 0 },
 				{ WR_C_W32, DSP0 + DSP_TXS_SLOT_BYTES, TXS_SLOT, 0 },
 				{ WR_C_W32, DSP0 + DSP_TXS_ZERO, zero, 0 },
 				{ WR_C_W32, DSP0 + DSP_TXS_STOP, 0, 0 },
-				{ WR_C_W32, DSP0 + DSP_B_ADDR, webtx_rfintf(band, chain, 0x660), 0 },
+				{ WR_C_W32, DSP0 + DSP_B_ADDR, webtx_rfintf(band, chain, banked ? 0x250 : 0x660), 0 },
 				{ WR_C_W32, DSP0 + DSP_B_ADDR2, webtx_rfintf(band, chain, 0x680), 0 },
-				{ WR_C_W32, DSP0 + DSP_B_MODE, DSP_B_STREAM, 0 },
+				{ WR_C_W32, DSP0 + DSP_B_MODE, banked ? DSP_B_STREAM_BANKED : DSP_B_STREAM, 0 },
 				{ WR_C_W32, DSP0 + DSP_B_VALUE2, period, 0 },
 				{ WR_C_W32, DSP0 + DSP_B_COUNT, 0, 0 },
 				{ WR_C_W32, DSP0 + DSP_FLAGS, 2, 0 },
@@ -2656,7 +2720,8 @@ static int tx_stream(const char *json, char *err, size_t len)
 		pthread_setaffinity_np(pusher, sizeof(cs), &cs);
 	}
 	ok = 1;
-	say("tx: streaming I/Q from UDP port %u at %.0f S/s (%s, Q %.0f ns ahead)", port, rate, cs16 ? "cs16" : "cs8", skew_ns);
+	say("tx: streaming I/Q from UDP port %u at %.0f S/s (%s, %s)", port, rate, cs16 ? "cs16" : "cs8",
+	    banked ? "banked" : "Q 56 ns ahead");
 	t_start = t_last = now();
 	for (;;) {
 		struct pollfd p = { fd, POLLIN, 0 };
@@ -2771,6 +2836,21 @@ end:
 		pthread_join(pusher, NULL);
 	}
 	tx_stream_halt();
+	if (bank_have) {
+		const uint32_t addr[5] = { webtx_rfintf(band, chain, 0x250), webtx_rfintf(band, chain, 0x668),
+					   webtx_rfintf(band, chain, 0x66c), webtx_rfintf(band, chain, 0x688),
+					   webtx_rfintf(band, chain, 0x68c) };
+		uint32_t back[5][4];
+		char e2[WR_ERR];
+
+		for (k = 0; k < 5; k++) {
+			back[k][0] = WR_C_W32;
+			back[k][1] = addr[k];
+			back[k][2] = bank_saved[k];
+			back[k][3] = 0;
+		}
+		tx_program((const uint32_t (*)[4])back, 5, NULL, e2, sizeof(e2));
+	}
 	close(fd);
 	pthread_mutex_lock(&tx.lock);
 	tx.streaming = 0;

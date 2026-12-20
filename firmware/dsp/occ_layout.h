@@ -4,6 +4,7 @@
  * Shared by the program, its start-up code and the WM's side (stream/occ.h).
  *
  *   0x0000  the box: who runs here and whether it still does
+ *   0x0014  the banked stream's selector words and banks (OCC_TXS_SEL, OCC_TXS_BANK)
  *   0x0040  the request: the WM writes FLAGS, THRESHOLD and EVERY, then a new number into REQ
  *   0x0060  the answer: DONE = REQ once the snapshot is taken in, and REPORTS, which has moved
  *           when that snapshot completed a report
@@ -61,6 +62,16 @@
 					 * BENCH_VALUE2 cycles; TXS_PLAYED counts the slots played (the WM
 					 * hands each back). With no slot to play it plays TXS_ZERO and counts
 					 * TXS_UNDER. Until TXS_STOP is not 0 */
+#define OCC_BENCH_STREAM_BANKED 5	/* the stream's player, a write and a half a sample: the TX LO-leakage
+					 * words hold a byte per TX gain step, the step is the one RFINTF
+					 * +0x250 [26:20] selects (through the BN +0xfc30 table), so two
+					 * words of four steps each are two banks: while one plays, a step a
+					 * sample (BENCH_ADDR = +0x250, OCC_TXS_SEL's words in turn), the
+					 * other takes the next four samples' I and Q in a write each
+					 * (OCC_TXS_BANK; Q 0x20 above I). I and Q change at once. Slots and
+					 * words as OCC_BENCH_STREAM; a sample every BENCH_VALUE2 cycles */
+#define OCC_TXS_SEL	0x0014		/* 8 words for +0x250: bank 0's steps 0..3, bank 1's */
+#define OCC_TXS_BANK	0x0034		/* the core's own addresses of bank 0's and bank 1's I words */
 /* The transmit stream's words (txs.h writes FILLED, the player PLAYED) and its ring. */
 #define OCC_TXS_FILLED	0x00a0
 #define OCC_TXS_PLAYED	0x00a4

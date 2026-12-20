@@ -409,6 +409,108 @@ static void bench(void)
 		W(OCC_BENCH_MISMATCH) = bad;
 		return;
 	}
+	if (mode == OCC_BENCH_STREAM_BANKED) {
+		const volatile uint32_t *slot;
+		uint32_t slots = W(OCC_TXS_SLOTS), groups = W(OCC_TXS_SLOT_BYTES) / 8u, z = W(OCC_TXS_ZERO);
+		uint32_t zi = (z & 0xffu) * 0x01010101u, zq = (z >> 8 & 0xffu) * 0x01010101u;
+		uint32_t period = vb, p = W(OCC_TXS_PLAYED), k = 0, under = 0, at, w0, w1, ni, nq, g, bank = 0, resync = 0;
+		uint32_t sel[8];
+		volatile uint32_t *bi[2], *bq[2];
+
+		if (slots < 2u || slots > OCC_TXS_SLOTS_MAX || !groups || groups > 0x800u)
+			return;
+		for (k = 0; k < slots; k++) {
+			uint32_t s0 = W(OCC_TXS_ADDR + 4u * k), s1 = s0 + groups * 8u;
+
+			if (s0 & 3u || !((s1 <= 0x10000u) || (s0 >= DTCM && s1 <= DTCM + 0x10000u)))
+				return;
+		}
+		for (k = 0; k < 8; k++)
+			sel[k] = W(OCC_TXS_SEL + 4u * k);
+		for (k = 0; k < 2; k++) {
+			bi[k] = (volatile uint32_t *)W(OCC_TXS_BANK + 4u * k);
+			bq[k] = bi[k] + 8;
+		}
+		k = 0;
+		W(OCC_TXS_UNDER) = 0;
+		W(OCC_BENCH_LAST) = 0;		/* the resyncs */
+		*bi[0] = zi;
+		*bq[0] = zq;
+		*bi[1] = zi;
+		*bq[1] = zq;
+		while (!W(OCC_TXS_STOP) && W(OCC_TXS_FILLED) == p)
+			;
+		at = cycles();
+		while (!W(OCC_TXS_STOP) && W(OCC_TXS_FILLED) - p < slots - 1u && (int32_t)(cycles() - at) < 6400000)
+			;
+		t0 = cycles();
+		at = t0;
+		/* bank 0 plays the null while bank 1 takes the first four samples; then in turn */
+		g = 0;
+		slot = 0;
+		while (!W(OCC_TXS_STOP)) {
+			const uint32_t *s = &sel[bank * 4u];
+			volatile uint32_t *li = bi[bank ^ 1u], *lq = bq[bank ^ 1u];
+
+			if (!slot) {
+				if (W(OCC_TXS_FILLED) == p) {
+					ni = zi;
+					nq = zq;
+					if (p)
+						under += 4u;
+					goto play;
+				}
+				slot = (const volatile uint32_t *)W(OCC_TXS_ADDR + 4u * k);
+				g = 0;
+			}
+			w0 = slot[2u * g];
+			w1 = slot[2u * g + 1u];
+			/* four samples (I low byte, Q high) into a word of their I bytes and one of Q */
+			ni = (w0 & 0xffu) | (w0 >> 8 & 0xff00u) | (w1 << 16 & 0xff0000u) | (w1 << 8 & 0xff000000u);
+			nq = (w0 >> 8 & 0xffu) | (w0 >> 16 & 0xff00u) | (w1 << 8 & 0xff0000u) | (w1 & 0xff000000u);
+			if (++g == groups) {
+				slot = 0;
+				if (++k == slots)
+					k = 0;
+				W(OCC_TXS_PLAYED) = ++p;
+			}
+play:
+			while ((int32_t)(cycles() - at) < 0)
+				;
+			*a = s[0];
+			at += period;
+			*li = ni;
+			while ((int32_t)(cycles() - at) < 0)
+				;
+			*a = s[1];
+			at += period;
+			*lq = nq;
+			while ((int32_t)(cycles() - at) < 0)
+				;
+			*a = s[2];
+			at += period;
+			while ((int32_t)(cycles() - at) < 0)
+				;
+			*a = s[3];
+			at += period;
+			if ((int32_t)(cycles() - at) > 0) {
+				bad++;
+				/* a stall of the bus (or of us) past four samples: the time is let go, else
+				 * every later sample would go out at once until caught up, and the slots
+				 * with them (a sample is 54 cycles of 56 at the top rate: little slack) */
+				if ((int32_t)(cycles() - at) > (int32_t)(4u * period)) {
+					at = cycles();
+					W(OCC_BENCH_LAST) = ++resync;
+				}
+			}
+			bank ^= 1u;
+			if (under)
+				W(OCC_TXS_UNDER) = under;
+		}
+		W(OCC_CYCLES) = cycles() - t0;
+		W(OCC_BENCH_MISMATCH) = bad;
+		return;
+	}
 	u0 = US_COUNTER;
 	t0 = cycles();
 	if (mode == OCC_BENCH_READ)
