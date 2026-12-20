@@ -165,7 +165,7 @@ static inline int wh_authorized(const struct wh_request *q, const char *token)
 static inline int wh_same_origin(const struct wh_request *q)
 {
 	if (!q->origin[0])
-		return 1;	/* not a browser: it has the token or it has not */
+		return 1;	/* not a browser (a browser sends its page's origin with every POST and WebSocket) */
 	return !strncmp(q->origin, "https://", 8) && q->host[0] && !strcmp(q->origin + 8, q->host);
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * w1700k-web [--port N] [--web DIR] [--device DEV] [--bin DIR] [--host-key FILE]
- * w1700k-web --token | --selftest | --bench
+ * w1700k-web --token | --selftest | --bench   (--login: ask for the token)
  *
  * The receiver's own web page, served by the unit itself over HTTPS: no host,
  * nothing cabled to the stream port. It loads the radio (our firmware set and
@@ -22,9 +22,11 @@
  * Receive only: every radio operation is a command to our firmware (webradio.h),
  * as from a host.
  *
- * Who is answered. The page itself (three static files) goes to anyone; every
- * request that reads or changes anything wants the unit's token, in the cookie
- * the login sets or as a bearer. The token, the TLS key and the self-signed
+ * Who is answered. Anyone on the network: the unit lives on its owner's LAN.
+ * A browser's request from another site's page (its Origin another host) is
+ * refused, so a page elsewhere cannot drive the radio through the owner's
+ * browser. With --login every request that reads or changes anything also
+ * wants the unit's token, in the cookie the login sets or as a bearer. The token, the TLS key and the self-signed
  * certificate are all derived from the unit's ssh host key (HMAC-SHA-256 under
  * a label each), so they are the unit's own, the same at every start and after
  * every update of the root, and nothing is written to flash for them: a write
@@ -70,6 +72,7 @@
 #include "webgps.h"
 #include "webhttp.h"
 #include "webradio.h"
+#include "webtx.h"
 
 #define STATE_FILE "/tmp/w1700k-state.json"
 #define STREAM_OUT "/tmp/w1700k-stream.json"
@@ -1310,6 +1313,7 @@ static int efr32_identify(struct wr_text *t, char *err, size_t len)
 /* ---- requests ---- */
 
 static char token[WH_TOKEN_CHARS + 1];
+static int login_required;	/* --login: the token is asked for */
 
 static void status_json(struct wr_text *t)
 {
@@ -1355,6 +1359,8 @@ static void reply_ok(struct wr_text *t, const char *json, const char *extra)
 }
 
 /* What needs no radio and no waiting: the page's own settings. 1 when the request was one. */
+static void tx_quick(const char *json, char *err, size_t len, const struct client *c);
+
 static int quick_command(const char *json, const char *op, struct client *c, struct wr_text *t)
 {
 	double v;
@@ -1413,6 +1419,16 @@ static int quick_command(const char *json, const char *op, struct client *c, str
 		reply_ok(t, json, NULL);
 		return 1;
 	}
+	if (!strcmp(op, "txset") || !strcmp(op, "cw")) {
+		char err[160] = "";
+
+		tx_quick(json, err, sizeof(err), c);
+		if (err[0])
+			reply_error(t, json, err);
+		else
+			reply_ok(t, json, NULL);
+		return 1;
+	}
 	if (!strcmp(op, "gps_data")) {
 		static __thread char body[12000];
 		struct wr_text g = { body, sizeof(body), 0 };
@@ -1454,6 +1470,922 @@ static void parts_json(struct wr_text *t)
 	wr_put(t, "}");
 }
 
+/* ---- the transmitter (webtx.h): keyed by the worker, fed by its own thread ---- */
+
+#define TX_SAVED_MAX 96U
+#define TX_TARGET 1920U		/* samples kept ahead in the player's ring: 40 ms */
+#define TX_NO_INPUT_S 3.0	/* a voice mode with no audio from the page this long unkeys */
+#define TX_TIMEOUT_S 600.0	/* the longest a transmission lasts */
+
+static struct {
+	pthread_mutex_t lock;
+	struct webtx m;
+	int keyed, playing, band, chain, owner;
+	unsigned pa, owner_gen;
+	double power_db, keyed_at, last_input, timeout_s, peak_shown, mic_shown;
+	uint32_t wr, fw_underruns, fw_late, fw_state;
+	unsigned nsaved;
+	struct { char kind; uint32_t addr, value; } saved[TX_SAVED_MAX];
+	char why[200];
+	int unkey_posted, checking, verified, tries;
+	int restore_due;		/* a restore failed: the feeder tries again; no keying meanwhile */
+	double restore_at;
+	uint32_t unlock_was;		/* the guard's unlock word before keying, put back after */
+	int unlock_set;
+	double carrier_db, null_db;	/* full-scale carrier and what is left of the null, dBFS on the receiver */
+} tx = { .lock = PTHREAD_MUTEX_INITIALIZER, .owner = -1, .chain = 1, .power_db = -10, .timeout_s = TX_TIMEOUT_S };
+
+static int worker_client = -1;
+static unsigned worker_gen;
+
+static int tx_io(const uint32_t (*w)[2], unsigned nw, uint32_t raddr, unsigned nr, uint32_t *out)
+{
+	char why[128];
+	int via;
+
+	return io_ctl(NULL, w, nw, raddr, nr, out, &via, 500, why, sizeof(why));
+}
+
+/* Where the transmission would put energy (webtx_span of t's mode at offset, from lo) against the
+ * rules: NULL when it may go out, else why not. */
+static const char *tx_check(const struct webtx *t, int64_t lo, double offset, char *err, size_t len)
+{
+	char ranges[400];
+	double a, b, f = (double)lo + offset;
+	int rc;
+
+	webtx_span(t, offset, &a, &b);
+	rc = webtx_allowed(WEBTX_RULES, (double)lo + a, (double)lo + b, ranges, sizeof(ranges));
+
+	if (rc < 0) {
+		snprintf(err, len, "the transmitter is off on this unit: " WEBTX_RULES
+			 " lists the frequency ranges it may use, one \"LOW_HZ HIGH_HZ\" a line");
+		return err;
+	}
+	if (rc) {
+		snprintf(err, len, "%.6f MHz (the signal %.6f-%.6f MHz, the LO included) is outside the ranges "
+			 WEBTX_RULES " allows: %s", f / 1e6, ((double)lo + a) / 1e6, ((double)lo + b) / 1e6,
+			 ranges[0] ? ranges : "none");
+		return err;
+	}
+	return NULL;
+}
+
+/* Run the ops of a program, n at most WR_CTL_MAX; 0 or -1 with the reason in err. */
+static int tx_program(const uint32_t (*ops)[4], unsigned n, uint32_t *res, char *err, size_t len)
+{
+	uint32_t status = 0;
+
+	if (wr_program(&R, ops, n, res, res ? n : 0, &status, 3.0)) {
+		snprintf(err, len, "%s", R.err);
+		return -1;
+	}
+	if (status) {
+		snprintf(err, len, "the radio's program stopped at op %u: %s", status >> 8, wr_ctl_status_text(status & 0xff));
+		return -1;
+	}
+	return 0;
+}
+
+/* What keying changed, kept in a file too: a web server that goes away while the chain is keyed
+ * leaves it to the next one, which puts it back (tx_adopt). */
+#define TX_SAVED_FILE "/run/w1700k-tx.saved"
+#define WEB_PPM_FILE "/etc/w1700k/ppm"	/* the radio's crystal error, ppm: one number */
+static void tx_save_file(void)
+{
+	FILE *f = fopen(TX_SAVED_FILE ".new", "w");
+	unsigned j;
+
+	if (!f)
+		return;
+	pthread_mutex_lock(&tx.lock);
+	fprintf(f, "band %d chain %d\n", tx.band, tx.chain);
+	for (j = 0; j < tx.nsaved; j++)
+		fprintf(f, "%c %08x %08x\n", tx.saved[j].kind, tx.saved[j].addr, tx.saved[j].value);
+	pthread_mutex_unlock(&tx.lock);
+	if (fclose(f) == 0)
+		rename(TX_SAVED_FILE ".new", TX_SAVED_FILE);
+}
+
+/* At start: a chain the last web server left keyed is taken as keyed, so the worker unkeys it. */
+static int tx_adopt(void)
+{
+	FILE *f = fopen(TX_SAVED_FILE, "r");
+	char kind;
+	unsigned a, v;
+	int band, chain;
+
+	if (!f)
+		return 0;
+	if (fscanf(f, "band %d chain %d\n", &band, &chain) == 2) {
+		pthread_mutex_lock(&tx.lock);
+		tx.band = band;
+		tx.chain = chain;
+		tx.nsaved = 0;
+		while (tx.nsaved < TX_SAVED_MAX && fscanf(f, " %c %x %x", &kind, &a, &v) == 3) {
+			tx.saved[tx.nsaved].kind = kind;
+			tx.saved[tx.nsaved].addr = a;
+			tx.saved[tx.nsaved].value = v;
+			tx.nsaved++;
+		}
+		tx.keyed = tx.nsaved > 0;
+		tx.unkey_posted = 1;	/* the feeder leaves it alone */
+		pthread_mutex_unlock(&tx.lock);
+	}
+	fclose(f);
+	return tx.keyed;
+}
+
+/* Key the chain (worker only): what the recipe changes is read and kept, then written. */
+static int tx_key(int band, int chain, unsigned pa, char *err, size_t len)
+{
+	struct webtx_write w[TX_SAVED_MAX + 8];
+	uint32_t ops[WR_CTL_MAX][4], res[WR_CTL_MAX], cur[TX_SAVED_MAX], addr[TX_SAVED_MAX], u;
+	char kind[TX_SAVED_MAX];
+	unsigned n = webtx_recipe(band, chain, pa, w, TX_SAVED_MAX + 8), i, j, nr = 0, m = 0;
+	uint32_t unlock[1][2] = { { TXP_UNLOCK, TXP_UNLOCK_TX } }, stop[1][2] = { { TXP_CTL, 0 } };
+
+	if (n > TX_SAVED_MAX + 8)
+		return snprintf(err, len, "the recipe is too long"), -1;
+	for (i = 0; i < n; i++) {
+		if (w[i].kind == 'd')
+			continue;
+		for (j = 0; j < nr; j++)
+			if (addr[j] == w[i].addr && kind[j] == w[i].kind)
+				break;
+		if (j == nr) {
+			if (nr == TX_SAVED_MAX)
+				return snprintf(err, len, "the recipe touches too many words"), -1;
+			addr[nr] = w[i].addr;
+			kind[nr++] = w[i].kind;
+		}
+	}
+	/* the guard's transmit refusals lifted (not the full unlock's, and not taken from it) */
+	if (wr_read(&R, TXP_UNLOCK, 1, &u))
+		return snprintf(err, len, "%s", R.err), -1;
+	if (u != 0x4b4c4e55U && u != TXP_UNLOCK_TX) {
+		if (wr_write(&R, (const uint32_t (*)[2])unlock, 1))
+			return snprintf(err, len, "%s", R.err), -1;
+		pthread_mutex_lock(&tx.lock);
+		tx.unlock_was = u;	/* put back once the chain is */
+		tx.unlock_set = 1;
+		pthread_mutex_unlock(&tx.lock);
+	}
+	if (wr_write(&R, (const uint32_t (*)[2])stop, 1))
+		return snprintf(err, len, "%s", R.err), -1;
+	for (j = 0; j < nr; j++) {
+		ops[j][0] = kind[j] == 'a' ? 7 : 3;
+		ops[j][1] = addr[j];
+		ops[j][2] = ops[j][3] = 0;
+	}
+	if (tx_program((const uint32_t (*)[4])ops, nr, res, err, len))
+		return -1;
+	memcpy(cur, res, sizeof(uint32_t) * nr);
+	pthread_mutex_lock(&tx.lock);
+	for (j = 0; j < nr; j++) {
+		tx.saved[j].kind = kind[j];
+		tx.saved[j].addr = addr[j];
+		tx.saved[j].value = res[j];
+	}
+	tx.nsaved = nr;
+	pthread_mutex_unlock(&tx.lock);
+	tx_save_file();
+	for (i = 0; i < n && m < WR_CTL_MAX; i++) {
+		if (w[i].kind == 'd') {
+			ops[m][0] = 4 | w[i].value << 12;
+			ops[m][1] = ops[m][2] = ops[m][3] = 0;
+			m++;
+			continue;
+		}
+		for (j = 0; j < nr; j++)
+			if (addr[j] == w[i].addr && kind[j] == w[i].kind)
+				break;
+		cur[j] = (cur[j] & ~w[i].mask) | (w[i].value & w[i].mask);
+		ops[m][0] = w[i].kind == 'a' ? 6 : 1;
+		ops[m][1] = w[i].addr;
+		ops[m][2] = cur[j];
+		ops[m][3] = 0;
+		m++;
+	}
+	return tx_program((const uint32_t (*)[4])ops, m, NULL, err, len);
+}
+
+/* The chain back as it was (worker only): the player stopped, every word kept put back. */
+static void tx_restore(void)
+{
+	uint32_t ops[WR_CTL_MAX][4], stop[1][2] = { { TXP_CTL, 0 } };
+	char err[WR_ERR];
+	unsigned j, m = 0;
+
+	tx_io((const uint32_t (*)[2])stop, 1, 0, 0, NULL);
+	nap(0.005);	/* the player writes its null at its next sample and stops */
+	pthread_mutex_lock(&tx.lock);
+	for (j = tx.nsaved; j-- > 0 && m < WR_CTL_MAX; m++) {
+		ops[m][0] = tx.saved[j].kind == 'a' ? 6 : 1;
+		ops[m][1] = tx.saved[j].addr;
+		ops[m][2] = tx.saved[j].value;
+		ops[m][3] = 0;
+	}
+	if (tx.unlock_set && m < WR_CTL_MAX) {
+		ops[m][0] = 1;
+		ops[m][1] = TXP_UNLOCK;
+		ops[m][2] = tx.unlock_was;
+		ops[m][3] = 0;
+		m++;
+	}
+	pthread_mutex_unlock(&tx.lock);
+	if (m && tx_program((const uint32_t (*)[4])ops, m, NULL, err, sizeof(err))) {
+		say("tx: restoring the chain failed (tried again in 2 s): %s", err);
+		pthread_mutex_lock(&tx.lock);	/* kept: the feeder tries again */
+		tx.restore_due = 1;
+		tx.restore_at = now() + 2;
+		pthread_mutex_unlock(&tx.lock);
+		return;
+	}
+	pthread_mutex_lock(&tx.lock);
+	tx.nsaved = 0;
+	tx.unlock_set = 0;
+	tx.restore_due = 0;
+	pthread_mutex_unlock(&tx.lock);
+	unlink(TX_SAVED_FILE);
+}
+
+static void tx_unkey(const char *why)
+{
+	int was;
+
+	char clean[200];
+	size_t i;
+
+	for (i = 0; why[i] && i < sizeof(clean) - 1; i++)
+		clean[i] = why[i] == '"' || why[i] == '\\' || (unsigned char)why[i] < 0x20 ? '\'' : why[i];
+	clean[i] = 0;
+	why = clean;
+	pthread_mutex_lock(&tx.lock);
+	was = tx.keyed;
+	tx.keyed = 0;
+	tx.checking = 0;
+	tx.owner = -1;
+	tx.unkey_posted = 0;
+	tx.m.cw_down = 0;
+	tx.m.forced = 0;
+	if (was)
+		snprintf(tx.why, sizeof(tx.why), "%s", why);
+	pthread_mutex_unlock(&tx.lock);
+	if (!was)
+		return;
+	tx_restore();
+	say("tx: unkeyed: %s", why);
+	event("{\"event\":\"tx\",\"keyed\":false,\"why\":\"%s\"}", why);
+}
+
+static int tx_keyed(void)
+{
+	int k;
+
+	pthread_mutex_lock(&tx.lock);
+	k = tx.keyed;
+	pthread_mutex_unlock(&tx.lock);
+	return k;
+}
+
+/* PA code and digital gain for a power on a band (tx.lock held). */
+static unsigned tx_power_locked(int band, double db)
+{
+	double digital;
+	unsigned pa = webtx_power_split(band, db, &digital);
+
+	tx.power_db = db;
+	tx.m.digital = digital;
+	return pa;
+}
+
+/* The page's DSP settings from a request (tx.lock held); err set on a bad one. */
+static void tx_settings_locked(const char *json, char *err, size_t len)
+{
+	char text[16];
+	double v;
+	int flag;
+
+	if (wh_json(json, "mode", text, sizeof(text)) == 's') {
+		int mode = webtx_mode_of(text);
+
+		if (mode < 0) {
+			snprintf(err, len, "mode: cw, usb, lsb, am, fm, tone, twotone or iq");
+			return;
+		}
+		if (mode != tx.m.mode) {
+			tx.m.mode = mode;
+			webtx_flush(&tx.m);
+		}
+	}
+	if (wh_json_number(json, "mic_gain", &v) == 1 && v >= -20 && v <= 40)
+		tx.m.mic_gain = pow(10, v / 20);
+	if (wh_json_number(json, "fm_dev", &v) == 1 && v >= 100 && v <= 5000)
+		tx.m.fm_dev = v;
+	if (wh_json_number(json, "tone", &v) == 1 && v >= -20000 && v <= 20000)
+		tx.m.tone_hz = v;
+	if (wh_json_bool(json, "key", &flag) == 1)
+		tx.m.cw_down = flag;
+	if (wh_json_bool(json, "dither", &flag) == 1)
+		tx.m.dither = flag;
+	{
+		double g = tx.m.iq_gain_db, ph = tx.m.iq_phase_deg;
+		int moved = 0;
+
+		if (wh_json_number(json, "iq_gain", &v) == 1 && fabs(v) <= 3)
+			g = v, moved = 1;
+		if (wh_json_number(json, "iq_phase", &v) == 1 && fabs(v) <= 20)
+			ph = v, moved = 1;
+		if (moved)
+			webtx_set_iq(&tx.m, g, ph);
+	}
+	{
+		char cw[600];
+		double wpm = 18;
+		int repeat = 0;
+
+		if (wh_json(json, "cw_text", cw, sizeof(cw)) == 's') {
+			wh_json_number(json, "wpm", &wpm);
+			wh_json_bool(json, "repeat", &repeat);
+			if (!cw[0])
+				webtx_cw_stop(&tx.m);
+			else if (webtx_cw_text(&tx.m, cw, wpm, repeat))
+				snprintf(err, len, "the text is too long for the keyer");
+		}
+	}
+}
+
+/* A request for the worker to unkey, from a thread that may not run programs itself. */
+static void tx_request_unkey(const char *why);
+
+/* The receiver's mean I and Q over n whole slices that complete after `settle` seconds; the
+ * difference of the means of their two halves in *spread (a measure of the mean's noise).
+ * 0, or -1 when no stream of `band` runs. */
+static int rx_mean(int band, unsigned n, double settle, double *mi, double *mq, double *spread)
+{
+	struct live at;
+	uint64_t from = 0, c;
+	double deadline, si[2] = { 0, 0 }, sq[2] = { 0, 0 };
+	unsigned i, k, got = 0;
+
+	nap(settle);
+	pthread_mutex_lock(&state_lock);
+	at = live;
+	pthread_mutex_unlock(&state_lock);
+	if (!at.streaming || at.band != band)
+		return -1;
+	pthread_rwlock_rdlock(&ring_lock);
+	if (ring.h)
+		from = ring_completed();
+	pthread_rwlock_unlock(&ring_lock);
+	deadline = now() + 1.0;
+	while (now() < deadline) {
+		pthread_rwlock_rdlock(&ring_lock);
+		if (!ring.h) {
+			pthread_rwlock_unlock(&ring_lock);
+			return -1;
+		}
+		c = ring_completed();
+		if (c >= from + n + 2 && n < ring.slices) {
+			for (i = 0; i < n; i++) {
+				const uint16_t *w;
+
+				if (!ring_full(c - n - 1 + i))
+					continue;
+				w = ring_slice(c - n - 1 + i);
+				for (k = 0; k < WEBDSP_SLICE_SAMPLES; k++) {
+					si[2 * i >= n] += webdsp_sext14(w[2 * k + 1]);
+					sq[2 * i >= n] += webdsp_sext14(w[2 * k]);
+				}
+				got++;
+			}
+			pthread_rwlock_unlock(&ring_lock);
+			if (got < 2)
+				return -1;
+			*mi = (si[0] + si[1]) / (got * (double)WEBDSP_SLICE_SAMPLES * 8191.0);
+			*mq = (sq[0] + sq[1]) / (got * (double)WEBDSP_SLICE_SAMPLES * 8191.0);
+			*spread = hypot(si[0] - si[1], sq[0] - sq[1]) / (got * (double)WEBDSP_SLICE_SAMPLES * 8191.0);
+			return 0;
+		}
+		pthread_rwlock_unlock(&ring_lock);
+		nap(0.003);
+	}
+	return -1;
+}
+
+static void tx_force(int on, int i, int q)
+{
+	pthread_mutex_lock(&tx.lock);
+	tx.m.forced = on;
+	tx.m.force_i = i;
+	tx.m.force_q = q;
+	pthread_mutex_unlock(&tx.lock);
+}
+
+#define TX_CHECK_LEVEL 64
+#define TX_CHECK_TRIES 5
+
+/*
+ * Whether the keyed chain transmits, and its carrier null (worker only).
+ *
+ * The chain's A-die sometimes does not enter its TX state although every register we know reads
+ * as it does when it does (about one keying in four) [measured: tools/txbench, txfail.py]. Its
+ * own receiver tells: the transmitter and the receiver of a band share the synthesizer, so a
+ * constant played into the TX LO-leakage words lands on the receiver's DC, coherently. Played at
+ * 0, at +TX_CHECK_LEVEL on I and on Q, the receiver's mean moves by d1 and d2 when the chain
+ * transmits; when it does not, the chain's state is taken through standby again or the
+ * generator restarted, and the check repeated.
+ *
+ * The same three means give the null: what the chain sends at 0 (m0 less the receiver's own DC
+ * before keying, `off`) is cancelled by the (I, Q) that the two responses say makes its opposite.
+ * 1 verified, 0 not (no stream on the band to check with), -1 the chain does not transmit.
+ */
+static int tx_verify_run(int band, int chain, double off_i, double off_q, int have_off);
+
+/* Check that the chain transmits and null its carrier: 1 verified, 0 not checked (no samples
+ * from the receiver), -1 not transmitting. Whatever happens, the samples are the generator's
+ * again after it, with the null; and the player's own silence is the null too. */
+static int tx_verify(int band, int chain, double off_i, double off_q, int have_off)
+{
+	int v = tx_verify_run(band, chain, off_i, off_q, have_off);
+	uint32_t zero[1][2] = { { TXP_ZERO, 0 } };
+
+	tx_force(0, 0, 0);
+	pthread_mutex_lock(&tx.lock);
+	zero[0][1] = (uint32_t)(uint8_t)(int8_t)tx.m.zero_i | (uint32_t)(uint8_t)(int8_t)tx.m.zero_q << 8;
+	pthread_mutex_unlock(&tx.lock);
+	tx_io((const uint32_t (*)[2])zero, 1, 0, 0, NULL);
+	return v;
+}
+
+static int tx_verify_run(int band, int chain, double off_i, double off_q, int have_off)
+{
+	double m0i, m0q, m1i, m1q, m2i, m2q, sp, sp1, sp2, d1i, d1q, d2i, d2q, thr, det, li, lq, zi, zq;
+	int try;
+
+	for (try = 0; try < TX_CHECK_TRIES; try++) {
+		tx_force(1, 0, 0);
+		if (rx_mean(band, 32, try ? 0.4 : 0.3, &m0i, &m0q, &sp))
+			return 0;
+		tx_force(1, TX_CHECK_LEVEL, 0);
+		if (rx_mean(band, 32, 0.12, &m1i, &m1q, &sp1))
+			return 0;
+		tx_force(1, 0, TX_CHECK_LEVEL);
+		if (rx_mean(band, 32, 0.12, &m2i, &m2q, &sp2))
+			return 0;
+		d1i = m1i - m0i;
+		d1q = m1q - m0q;
+		d2i = m2i - m0i;
+		d2q = m2q - m0q;
+		thr = 8 * (sp + sp1 + sp2) / 3 + 2e-4;
+		pthread_mutex_lock(&tx.lock);
+		tx.tries = try + 1;
+		pthread_mutex_unlock(&tx.lock);
+		if (hypot(d1i, d1q) > thr && hypot(d2i, d2q) > thr)
+			break;
+		say("tx: chain %d not transmitting (response %.2g, %.2g, threshold %.2g); again", chain,
+		    hypot(d1i, d1q), hypot(d2i, d2q), thr);
+		{
+			uint32_t again[][4] = {
+				{ 6, webtx_areg(band, chain, 0x010), 0x000023c1U, 0 }, { 4 | 50U << 12, 0, 0, 0 },
+				{ 6, webtx_areg(band, chain, 0x010), 0x01fa23c5U, 0 }, { 4 | 50U << 12, 0, 0, 0 },
+				{ 6, webtx_areg(band, chain, 0x010), 0x01f823c5U, 0 }, { 4 | 50U << 12, 0, 0, 0 },
+			}, restart[][4] = {
+				{ 1, webtx_bn(band, 0xa004), 0, 0 }, { 4 | 20U << 12, 0, 0, 0 },
+				{ 1, webtx_bn(band, 0xa004), 0x41000000U, 0 },
+			};
+			char err[WR_ERR];
+
+			if (try % 2 == 0)
+				tx_program((const uint32_t (*)[4])again, 6, NULL, err, sizeof(err));
+			else
+				tx_program((const uint32_t (*)[4])restart, 3, NULL, err, sizeof(err));
+		}
+	}
+	if (try == TX_CHECK_TRIES) {
+		tx_force(0, 0, 0);
+		return -1;
+	}
+	/* The reference for the null: the receiver's DC with the chain keyed but its PA at the lowest
+	 * code (the carrier through it 40 dB or more down). Keying moves the receiver's own DC too,
+	 * as much as a whole full-scale carrier where the chains couple weakly (5-7 GHz) [measured]:
+	 * the DC before keying would aim the null at that. */
+	{
+		uint32_t low[][4] = {
+			{ 8, webtx_areg(band, chain, 0x200), 1U << 16 | 0x7fU, 1U << 16 }, { 2, webtx_rfintf(band, chain, 0x250), 0x0ff00000U, 1U << 27 },
+		}, back[][4] = {
+			{ 8, webtx_areg(band, chain, 0x200), 1U << 16 | 0x7fU, 1U << 16 | tx.pa }, { 2, webtx_rfintf(band, chain, 0x250), 0x0ff00000U, 1U << 27 | tx.pa << 20 },
+		};
+		char err[WR_ERR];
+		double ri, rq;
+
+		if (!tx_program((const uint32_t (*)[4])low, 2, NULL, err, sizeof(err))) {
+			int got = !rx_mean(band, 32, 0.15, &ri, &rq, &sp);
+
+			tx_program((const uint32_t (*)[4])back, 2, NULL, err, sizeof(err));
+			if (got) {
+				off_i = ri;
+				off_q = rq;
+				have_off = 1;
+			}
+			usleep(100000);
+		}
+	}
+	/* the null: d1 zi + d2 zq = -L (TX_CHECK_LEVEL units), as two real equations */
+	li = have_off ? m0i - off_i : 0;
+	lq = have_off ? m0q - off_q : 0;
+	det = d1i * d2q - d2i * d1q;
+	zi = zq = 0;
+	if (have_off && fabs(det) > 1e-12) {
+		zi = TX_CHECK_LEVEL * (-li * d2q + lq * d2i) / det;
+		zq = TX_CHECK_LEVEL * (-lq * d1i + li * d1q) / det;
+	}
+	zi = zi > 40 ? 40 : zi < -40 ? -40 : zi;
+	zq = zq > 40 ? 40 : zq < -40 ? -40 : zq;
+	pthread_mutex_lock(&tx.lock);
+	tx.m.zero_i = (int)lrint(zi);
+	tx.m.zero_q = (int)lrint(zq);
+	tx.carrier_db = 20 * log10(hypot(d1i, d1q) * 127.0 / TX_CHECK_LEVEL + 1e-12);
+	tx.m.forced = 1;
+	tx.m.force_i = tx.m.zero_i;
+	tx.m.force_q = tx.m.zero_q;
+	pthread_mutex_unlock(&tx.lock);
+	/* what is left, measured, and taken out again: the responses are not quite linear near 0 */
+	for (try = 0; have_off && try < 3; try++) {
+		if (rx_mean(band, 32, 0.12, &m1i, &m1q, &sp))
+			break;
+		li = m1i - off_i;
+		lq = m1q - off_q;
+		pthread_mutex_lock(&tx.lock);
+		tx.null_db = 20 * log10(hypot(li, lq) + 1e-12);
+		pthread_mutex_unlock(&tx.lock);
+		if (try == 2 || fabs(det) <= 1e-12)
+			break;
+		zi += TX_CHECK_LEVEL * (-li * d2q + lq * d2i) / det;
+		zq += TX_CHECK_LEVEL * (-lq * d1i + li * d1q) / det;
+		zi = zi > 40 ? 40 : zi < -40 ? -40 : zi;
+		zq = zq > 40 ? 40 : zq < -40 ? -40 : zq;
+		pthread_mutex_lock(&tx.lock);
+		tx.m.zero_i = (int)lrint(zi);
+		tx.m.zero_q = (int)lrint(zq);
+		tx.m.force_i = tx.m.zero_i;
+		tx.m.force_q = tx.m.zero_q;
+		pthread_mutex_unlock(&tx.lock);
+	}
+	tx_force(0, 0, 0);
+	say("tx: chain %d transmits (try %d): full scale %.1f dBFS on the receiver, null (%d, %d) leaves %.1f dBFS",
+	    chain, tx.tries, tx.carrier_db, tx.m.zero_i, tx.m.zero_q, tx.null_db);
+	return 1;
+}
+
+/* {"op":"tx","on":true|false, "mode", "offset", "power", "mic_gain", "fm_dev", "tone", "chain"} */
+static int tx_command(const char *json, char *err, size_t len)
+{
+	int on = -1, flag, band = R.band, was_mode;
+	double v, offset, was_tone, was_dev;
+	unsigned pa;
+	char why[120] = "the page unkeyed";
+
+	if (wh_json_bool(json, "on", &flag) == 1)
+		on = flag;
+	if (on == 0) {
+		char given[120];
+
+		if (wh_json(json, "why", given, sizeof(given)) == 's' && given[0])
+			snprintf(why, sizeof(why), "%s", given);
+		tx_unkey(why);
+		return 0;
+	}
+	pthread_mutex_lock(&tx.lock);
+	offset = tx.m.offset_hz;
+	if (wh_json_number(json, "offset", &v) == 1 && fabs(v) <= 20000)
+		offset = v;
+	was_mode = tx.m.mode;
+	was_tone = tx.m.tone_hz;
+	was_dev = tx.m.fm_dev;
+	tx_settings_locked(json, err, len);
+	if (wh_json_number(json, "power", &v) == 1 && v <= 0 && v >= WEBTX_POWER_MIN_DB)
+		pa = tx_power_locked(tx.keyed ? tx.band : band, v);
+	else
+		pa = tx_power_locked(tx.keyed ? tx.band : band, tx.power_db);
+	if (!tx.keyed && wh_json_number(json, "chain", &v) == 1 && v >= 0 && v <= 3)
+		tx.chain = (int)v;
+	pthread_mutex_unlock(&tx.lock);
+	if (err[0])
+		return -1;
+	if (wr_require_loaded(&R)) {
+		snprintf(err, len, "%s", R.err);
+		return -1;
+	}
+	pthread_mutex_lock(&tx.lock);
+	flag = tx.restore_due;
+	pthread_mutex_unlock(&tx.lock);
+	if (flag) {
+		snprintf(err, len, "the last unkeying did not finish (the chain could not be put back); trying again");
+		return -1;
+	}
+	if (tx_check(&tx.m, R.b[tx_keyed() ? tx.band : band].lo_hz, offset, err, len)) {
+		pthread_mutex_lock(&tx.lock);	/* what the request changed that moves the signal goes back */
+		if (tx.m.mode != was_mode) {
+			tx.m.mode = was_mode;
+			webtx_flush(&tx.m);
+		}
+		tx.m.tone_hz = was_tone;
+		tx.m.fm_dev = was_dev;
+		pthread_mutex_unlock(&tx.lock);
+		return -1;
+	}
+	pthread_mutex_lock(&tx.lock);
+	tx.m.offset_hz = offset;
+	if (tx.keyed) {
+		/* the power's PA part, if it moved */
+		int moved = pa != tx.pa;
+		uint32_t ops[2][4] = {
+			{ 8, webtx_areg(tx.band, tx.chain, 0x200), 1U << 16 | 0x7fU, 1U << 16 | pa },
+			{ 2, webtx_rfintf(tx.band, tx.chain, 0x250), 0x0ff00000U, 1U << 27 | pa << 20 },
+		};
+
+		tx.pa = pa;
+		pthread_mutex_unlock(&tx.lock);
+		return moved ? tx_program((const uint32_t (*)[4])ops, 2, NULL, err, len) : 0;
+	}
+	if (on != 1) {
+		pthread_mutex_unlock(&tx.lock);
+		return 0;
+	}
+	if (band < 0 || band > 2) {
+		pthread_mutex_unlock(&tx.lock);
+		snprintf(err, len, "no such band");
+		return -1;
+	}
+	tx.band = band;
+	tx.pa = pa;
+	pthread_mutex_unlock(&tx.lock);
+	{
+		double off_i = 0, off_q = 0, sp;
+		int have_off = !rx_mean(band, 32, 0, &off_i, &off_q, &sp), v;
+
+		if (tx_key(band, tx.chain, pa, err, len)) {
+			tx_restore();
+			return -1;
+		}
+		pthread_mutex_lock(&tx.lock);
+		webtx_flush(&tx.m);
+		tx.m.zero_i = tx.m.zero_q = 0;
+		tx.m.forced = 1;
+		tx.m.force_i = tx.m.force_q = 0;
+		tx.keyed = 1;
+		tx.checking = 1;
+		tx.verified = 0;
+		tx.tries = 0;
+		tx.carrier_db = tx.null_db = -200;
+		tx.m.audio_short = tx.m.iq_short = 0;	/* the gaps of this transmission */
+		tx.playing = 0;
+		tx.unkey_posted = 0;
+		tx.owner = worker_client;
+		tx.owner_gen = worker_gen;
+		tx.why[0] = 0;
+		pthread_mutex_unlock(&tx.lock);
+		v = tx_verify(band, tx.chain, off_i, off_q, have_off);
+		if (v < 0) {
+			tx_unkey("the chain did not start transmitting");
+			snprintf(err, len, "the chain did not start transmitting after %d tries", TX_CHECK_TRIES);
+			return -1;
+		}
+		pthread_mutex_lock(&tx.lock);
+		tx.checking = 0;
+		tx.verified = v;
+		webtx_flush(&tx.m);
+		tx.keyed_at = tx.last_input = now();
+		pthread_mutex_unlock(&tx.lock);
+	}
+	say("tx: keyed band %d chain %d at %.6f MHz, %s, %.0f dB (PA %#x)", band, tx.chain,
+	    (R.b[band].lo_hz + offset) / 1e6, webtx_mode_names[tx.m.mode], tx.power_db, pa);
+	event("{\"event\":\"tx\",\"keyed\":true}");
+	return 0;
+}
+
+/* {"op":"txset", ...}: the DSP settings alone, no registers: at once, from any thread. */
+static void tx_quick(const char *json, char *err, size_t len, const struct client *c)
+{
+	double v, offset;
+	int mode, idx = c ? (int)(c - clients) : -1;
+	double tone, dev;
+
+	pthread_mutex_lock(&tx.lock);
+	if (tx.keyed && tx.owner >= 0 && (idx != tx.owner || clients[idx].gen != tx.owner_gen)) {
+		pthread_mutex_unlock(&tx.lock);
+		snprintf(err, len, "another page holds the transmitter");
+		return;
+	}
+	mode = tx.m.mode;
+	tone = tx.m.tone_hz;
+	dev = tx.m.fm_dev;
+	offset = tx.m.offset_hz;
+	tx_settings_locked(json, err, len);
+	if (!err[0] && wh_json_number(json, "offset", &v) == 1 && fabs(v) <= 20000)
+		offset = v;
+	if (!err[0] && tx.keyed && tx_check(&tx.m, R.b[tx.band].lo_hz, offset, err, len)) {
+		/* not there: what the request changed that moves the signal goes back */
+		if (tx.m.mode != mode) {
+			tx.m.mode = mode;
+			webtx_flush(&tx.m);
+		}
+		tx.m.tone_hz = tone;
+		tx.m.fm_dev = dev;
+	} else if (!err[0]) {
+		tx.m.offset_hz = offset;
+	}
+	pthread_mutex_unlock(&tx.lock);
+}
+
+/* A binary frame from a page: [type, 0, samples...]: 1 audio (int16 mono, TX_AUDIO_RATE), 2 I/Q
+ * (int16 pairs, TX_RATE). Taken only from the page that keyed. */
+static void tx_input(int index, const uint8_t *p, size_t n)
+{
+	static __thread int16_t s[WH_WS_IN_MAX / 2];
+	size_t k = (n - 2) / 2;
+
+	if (n < 4)
+		return;
+	memcpy(s, p + 2, k * 2);
+	pthread_mutex_lock(&tx.lock);
+	if (tx.keyed && tx.owner == index && clients[index].gen == tx.owner_gen) {
+		if (p[0] == 1) {
+			webtx_audio_push(&tx.m, s, (unsigned)k);
+			if (webtx_wants_audio(tx.m.mode))
+				tx.last_input = now();
+		} else if (p[0] == 2) {
+			webtx_iq_push(&tx.m, s, (unsigned)(k / 2));
+			if (tx.m.mode == WEBTX_IQ)
+				tx.last_input = now();
+		}
+	}
+	pthread_mutex_unlock(&tx.lock);
+}
+
+static void tx_client_gone(int index, unsigned gen)
+{
+	int gone;
+
+	pthread_mutex_lock(&tx.lock);
+	gone = tx.keyed && tx.owner == index && tx.owner_gen == gen;
+	pthread_mutex_unlock(&tx.lock);
+	if (gone)
+		tx_request_unkey("the page that keyed closed");
+}
+
+/* Feed the player: start it once keyed, keep TX_TARGET samples ahead of it, stop it once unkeyed;
+ * and the watchdogs. */
+static void *tx_thread(void *arg)
+{
+	static uint16_t buf[TXP_RING_SAMPLES];
+	static uint32_t w[WR_IOCTL_WORDS][2];
+
+	(void)arg;
+	for (;;) {
+		uint32_t st[TXP_WORDS_READ], fill, want, i;
+		int keyed, playing, chain, band;
+		const char *stop = NULL;
+		double t;
+
+		nap(0.004);
+		pthread_mutex_lock(&tx.lock);
+		if (tx.restore_due && !tx.keyed && now() > tx.restore_at) {
+			tx.restore_at = now() + 2;
+			pthread_mutex_unlock(&tx.lock);
+			tx_restore();
+			continue;
+		}
+		keyed = tx.keyed && !tx.unkey_posted;
+		playing = tx.playing;
+		chain = tx.chain;
+		band = tx.band;
+		t = now();
+		if (tx.checking)
+			;
+		else if (keyed && t - tx.keyed_at > tx.timeout_s)
+			stop = "the transmission reached its time limit";
+		else if (keyed && webtx_wants_audio(tx.m.mode) && t - tx.last_input > TX_NO_INPUT_S)
+			stop = "no audio came from the page";
+		else if (keyed && tx.m.mode == WEBTX_IQ && t - tx.last_input > TX_NO_INPUT_S)
+			stop = "no I/Q came from the page";
+		pthread_mutex_unlock(&tx.lock);
+		if (stop) {
+			tx_request_unkey(stop);
+			keyed = 0;
+		}
+		if (!keyed) {
+			if (playing) {
+				w[0][0] = TXP_CTL;
+				w[0][1] = 0;
+				tx_io((const uint32_t (*)[2])w, 1, 0, 0, NULL);
+				pthread_mutex_lock(&tx.lock);
+				tx.playing = 0;
+				pthread_mutex_unlock(&tx.lock);
+			}
+			continue;
+		}
+		if (!playing) {
+			uint32_t setup[][2] = {
+				{ TXP_CTL, 0 }, { TXP_RD, 0 }, { TXP_WR, 0 }, { TXP_PERIOD, TX_CORE_HZ / TX_RATE },
+				{ TXP_ADDR_I, webtx_rfintf(band, chain, 0x660) }, { TXP_ADDR_Q, webtx_rfintf(band, chain, 0x680) },
+				{ TXP_WORDS, 8 }, { TXP_SUBSHIFT, TX_SUBSHIFT }, { TXP_UNDERRUNS, 0 }, { TXP_LATE, 0 },
+				{ TXP_ZERO, 0 },
+			};
+
+			pthread_mutex_lock(&tx.lock);
+			setup[10][1] = (uint32_t)(uint8_t)(int8_t)tx.m.zero_i | (uint32_t)(uint8_t)(int8_t)tx.m.zero_q << 8;
+			pthread_mutex_unlock(&tx.lock);
+			if (tx_io((const uint32_t (*)[2])setup, sizeof(setup) / sizeof(setup[0]), 0, 0, NULL))
+				continue;
+			tx.wr = 0;
+			st[5] = 0;
+		} else if (tx_io(NULL, 0, TXP_BASE, TXP_WORDS_READ, st)) {
+			continue;
+		} else {
+			pthread_mutex_lock(&tx.lock);
+			tx.fw_underruns = st[6];
+			tx.fw_state = st[7];
+			tx.fw_late = st[10];
+			pthread_mutex_unlock(&tx.lock);
+			if (st[7] == TXP_ST_REFUSED) {
+				tx_request_unkey("the firmware refused to play: its transmit unlock is not set");
+				continue;
+			}
+		}
+		fill = tx.wr - st[5];
+		if (fill > TXP_RING_SAMPLES)
+			fill = TXP_RING_SAMPLES;
+		want = fill < TX_TARGET ? (TX_TARGET - fill) & ~1U : 0;
+		if (!want)
+			continue;
+		pthread_mutex_lock(&tx.lock);
+		webtx_generate(&tx.m, buf, want);
+		pthread_mutex_unlock(&tx.lock);
+		for (i = 0; i < want;) {
+			unsigned k = 0, j = i;
+
+			while (k < WR_IOCTL_WORDS - 1 && j < want) {
+				uint32_t at = (tx.wr + j) % TXP_RING_SAMPLES;	/* even: whole words */
+
+				w[k][0] = TXP_RING + 2 * at;
+				w[k][1] = (uint32_t)buf[j] | (uint32_t)buf[j + 1] << 16;
+				k++;
+				j += 2;
+			}
+			w[k][0] = TXP_WR;
+			w[k][1] = tx.wr + j;
+			if (tx_io((const uint32_t (*)[2])w, k + 1, 0, 0, NULL))
+				break;
+			i = j;		/* only what reached the ring counts */
+		}
+		tx.wr += i;
+		if (!playing) {
+			w[0][0] = TXP_CTL;
+			w[0][1] = TXP_RUN_MAGIC;
+			/* under the lock: an unkey cannot slip in between and have its restore run first */
+			pthread_mutex_lock(&tx.lock);
+			if (tx.keyed && !tx.unkey_posted && !tx_io((const uint32_t (*)[2])w, 1, 0, 0, NULL))
+				tx.playing = 1;
+			pthread_mutex_unlock(&tx.lock);
+		}
+	}
+	return NULL;
+}
+
+/* The transmitter's state, a JSON member. */
+static void tx_json(struct wr_text *t)
+{
+	char ranges[400];
+	int allowed;
+	double fifo;
+
+	allowed = webtx_allowed(WEBTX_RULES, 0, 0, ranges, sizeof(ranges)) >= 0;
+	pthread_mutex_lock(&tx.lock);
+	fifo = webtx_wants_audio(tx.m.mode) ? (tx.m.a_wr - tx.m.a_rd) * 1000.0 / TX_AUDIO_RATE
+	       : tx.m.mode == WEBTX_IQ ? (tx.m.q_wr - tx.m.q_rd) * 1000.0 / TX_RATE : 0;
+	wr_put(t, ",\"tx\":{\"allowed\":%s,\"ranges\":\"%s\",\"keyed\":%s,\"playing\":%s,\"band\":%d,\"chain\":%d,"
+	       "\"mode\":\"%s\",\"offset_hz\":%.1f,\"lo_hz\":%lld,\"power_db\":%.1f,\"pa\":%u,\"secs\":%.1f,"
+	       "\"peak\":%.3f,\"mic_peak\":%.3f,\"fifo_ms\":%.0f,\"underruns\":%u,\"late\":%u,\"short\":%u,"
+	       "\"limit_s\":%.0f,\"checking\":%s,\"verified\":%s,\"tries\":%d,\"carrier_db\":%.1f,"
+	       "\"null_db\":%.1f,\"zero\":[%d,%d],\"dither\":%s,\"rate_ppm\":%.0f,\"iq_gain\":%.2f,\"iq_phase\":%.2f,\"restore_due\":%s,\"why\":",
+	       allowed ? "true" : "false", ranges, tx.keyed ? "true" : "false", tx.playing ? "true" : "false",
+	       tx.keyed ? tx.band : R.band, tx.chain, webtx_mode_names[tx.m.mode], tx.m.offset_hz,
+	       (long long)R.b[tx.keyed ? tx.band : R.band].lo_hz, tx.power_db, tx.pa,
+	       tx.keyed ? now() - tx.keyed_at : 0.0, tx.m.peak, tx.m.audio_peak, fifo, tx.fw_underruns, tx.fw_late,
+	       tx.m.audio_short + tx.m.iq_short, tx.timeout_s, tx.checking ? "true" : "false",
+	       tx.verified ? "true" : "false", tx.tries, tx.carrier_db, tx.null_db, tx.m.zero_i, tx.m.zero_q,
+	       tx.m.dither ? "true" : "false", tx.m.a_ratio ? (tx.m.a_ratio - 1) * 1e6 : 0.0, tx.m.iq_gain_db, tx.m.iq_phase_deg,
+	       tx.restore_due ? "true" : "false");
+	wr_put_string(t, tx.why);
+	wr_put(t, "}");
+	tx.m.peak = 0;
+	tx.m.audio_peak = 0;
+	pthread_mutex_unlock(&tx.lock);
+}
+
 /* One request on the radio's worker: its reply into t. */
 static void worker_command(const char *json, struct wr_text *t)
 {
@@ -1467,6 +2399,16 @@ static void worker_command(const char *json, struct wr_text *t)
 	memset(&q, 0, sizeof(q));
 	extra[0] = 0;
 	wh_json(json, "op", op, sizeof(op));
+	if (tx_keyed() && (!strcmp(op, "load") || !strcmp(op, "configure") || !strcmp(op, "tune") || !strcmp(op, "ppm") ||
+			   !strcmp(op, "restart")))
+		tx_unkey("the radio was retuned or reloaded");
+	if (!strcmp(op, "tx")) {
+		if (tx_command(json, err, sizeof(err)))
+			reply_error(t, json, err);
+		else
+			reply_ok(t, json, NULL);
+		return;
+	}
 	if (!strcmp(op, "load")) {
 		q.what = WR_LOAD;
 		q.band = wh_json_number(json, "band", &v) == 1 ? (int)v : -1;
@@ -1480,6 +2422,25 @@ static void worker_command(const char *json, struct wr_text *t)
 	} else if (!strcmp(op, "start") || !strcmp(op, "stop")) {
 		q.what = op[2] == 'a' ? WR_START : WR_STOP;
 		rc = wr_run(&R, &q);
+	} else if (!strcmp(op, "ppm")) {
+		/* the radio's crystal error, ppm (+: it runs fast): kept in WEB_PPM_FILE; the active
+		 * band's LO set again for it */
+		FILE *f;
+
+		if (wh_json_number(json, "ppm", &v) != 1 || fabs(v) > 50) {
+			reply_error(t, json, "ppm: a number, -50..50");
+			return;
+		}
+		R.ppm = v;
+		if ((f = fopen(WEB_PPM_FILE, "w"))) {
+			fprintf(f, "%.3f\n", v);
+			fclose(f);
+		}
+		if (R.loaded > 0) {
+			q.what = WR_TUNE;
+			q.hz = R.b[R.band].lo_hz;
+			rc = wr_run(&R, &q);
+		}
 	} else if (!strcmp(op, "tune")) {
 		q.what = WR_TUNE;
 		if (wh_json_number(json, "hz", &v) != 1) {
@@ -1570,6 +2531,31 @@ static void job_post(struct job *j)
 	pthread_mutex_unlock(&jobs_lock);
 }
 
+static void tx_request_unkey(const char *why)
+{
+	struct job *j;
+	int posted;
+
+	uint32_t quiet[2][2] = { { TXP_CTL, 0 }, { 0, 0 } };
+	int keyed;
+
+	pthread_mutex_lock(&tx.lock);
+	posted = tx.unkey_posted;
+	tx.unkey_posted = 1;
+	keyed = tx.keyed;
+	quiet[1][0] = webtx_bn(tx.band, 0xa004);
+	pthread_mutex_unlock(&tx.lock);
+	/* At once, not behind whatever the worker is doing: the player stopped and the generator's
+	 * datapath down (the TX LO-leakage words then reach nothing). The worker puts the rest back. */
+	if (keyed && !posted)
+		tx_io((const uint32_t (*)[2])quiet, 2, 0, 0, NULL);
+	if (posted || !(j = calloc(1, sizeof(*j))))
+		return;
+	snprintf(j->json, sizeof(j->json), "{\"op\":\"tx\",\"on\":false,\"why\":\"%.120s\"}", why);
+	j->client = -2;		/* nobody waits: the worker frees it */
+	job_post(j);
+}
+
 static void *worker_thread(void *arg)
 {
 	static char reply[REPLY_MAX];
@@ -1589,7 +2575,13 @@ static void *worker_thread(void *arg)
 			jobs_tail = NULL;
 		pthread_mutex_unlock(&jobs_lock);
 		reply[0] = 0;
+		worker_client = j->client;
+		worker_gen = j->gen;
 		worker_command(j->json, &t);
+		if (j->client == -2) {
+			free(j);
+			continue;
+		}
 		if (t.overflow)
 			snprintf(reply, sizeof(reply), "{\"ok\":false,\"error\":\"the reply did not fit\"}");
 		if (j->client >= 0) {
@@ -1652,6 +2644,84 @@ static char *command(const char *json, int index)
 
 /* ---- statistics, once a second, to every page ---- */
 
+/* ---- the board monitor (NCT7802 on I2C0, include/hw/an7581/w1700k_board.h) and the SoC sensor ---- */
+
+/* An integer from a sysfs file; -1 if it cannot be read. */
+static long read_long(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	long v = -1;
+
+	if (f) {
+		if (fscanf(f, "%ld", &v) != 1)
+			v = -1;
+		fclose(f);
+	}
+	return v;
+}
+
+/* The board monitor's hwmon directory ("" when there is none), looked up by its driver's name. */
+static void board_hwmon(char *dir, size_t size)
+{
+	DIR *d = opendir("/sys/class/hwmon");
+	struct dirent *e;
+
+	dir[0] = 0;
+	while (d && (e = readdir(d))) {
+		char path[256], name[32] = "";
+		FILE *f;
+
+		if (e->d_name[0] == '.' || strlen(e->d_name) > 32)
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/hwmon/%.32s/name", e->d_name);
+		if (!(f = fopen(path, "r")))
+			continue;
+		if (fgets(name, sizeof(name), f) && !strncmp(name, "nct7802", 7))
+			snprintf(dir, size, "/sys/class/hwmon/%.32s", e->d_name);
+		fclose(f);
+		if (dir[0])
+			break;
+	}
+	if (d)
+		closedir(d);
+}
+
+/* The fan's speed and the temperatures, as JSON members (null for what is not there): the board
+ * monitor's fan 1 and its local sensor (temp1; its second remote sensor is not connected and reads
+ * 127 C), and the SoC's own sensor (thermal zone 0). */
+static void board_json(struct wr_text *t)
+{
+	static char dir[128];
+	static int looked;
+	char path[192];
+	long rpm = -1, board = -1, soc;
+
+	if (!looked) {
+		board_hwmon(dir, sizeof(dir));
+		looked = 1;
+	}
+	if (dir[0]) {
+		snprintf(path, sizeof(path), "%s/fan1_input", dir);
+		rpm = read_long(path);
+		snprintf(path, sizeof(path), "%s/temp1_input", dir);
+		board = read_long(path);
+	}
+	soc = read_long("/sys/class/thermal/thermal_zone0/temp");
+	wr_put(t, ",\"board\":{");
+	if (rpm >= 0)
+		wr_put(t, "\"fan_rpm\":%ld", rpm);
+	else
+		wr_put(t, "\"fan_rpm\":null");
+	if (board > -100000)
+		wr_put(t, ",\"board_c\":%.1f", board / 1000.0);
+	else
+		wr_put(t, ",\"board_c\":null");
+	if (soc > -100000)
+		wr_put(t, ",\"soc_c\":%.1f}", soc / 1000.0);
+	else
+		wr_put(t, ",\"soc_c\":null}");
+}
+
 static void *stats_thread(void *arg)
 {
 	unsigned long long last[8][2] = { { 0 } };
@@ -1705,12 +2775,15 @@ static void *stats_thread(void *arg)
 		wr_put(&t, "],\"stream_msps\":%.2f,\"spectrum\":{\"fps\":%.1f,\"fft_ms\":%.3f,\"per_frame\":%u,\"cpu\":%.3f},"
 		       "\"demod\":{\"running\":%s,\"cpu\":%.3f,\"helper_cpu\":%.3f,\"realtime\":%.4f,\"lag_ms\":%.1f,"
 		       "\"gaps\":%llu,"
-		       "\"slices\":%llu,\"skipped\":%llu,\"level_db\":%.1f,\"tuned_hz\":%.1f}}", msps,
+		       "\"slices\":%llu,\"skipped\":%llu,\"level_db\":%.1f,\"tuned_hz\":%.1f}", msps,
 		       at.streaming ? stats.fps : 0.0, stats.fft_ms, stats.blocks, at.streaming ? stats.spectrum_cpu : 0.0,
 		       wr_tri(stats.running), stats.cpu, stats.mix_cpu,
 		       stats.realtime, stats.lag_ms, (unsigned long long)stats.gaps, (unsigned long long)stats.slices,
 		       (unsigned long long)stats.skipped, stats.level_db, stats.tuned_hz);
 		pthread_mutex_unlock(&stats_lock);
+		board_json(&t);
+		tx_json(&t);
+		wr_put(&t, "}");
 		broadcast_text(json, 0);
 		/* a stream that ended by itself is noticed here */
 		if (!(++tick % 2) && at.streaming) {
@@ -1905,7 +2978,7 @@ static int tls_write(struct conn *c, const uint8_t *buf, size_t len)
 static int respond(struct conn *c, int status, const char *type, const char *extra, const void *body, size_t len)
 {
 	const char *reason = status == 200 ? "OK" : status == 204 ? "No Content" : status == 400 ? "Bad Request"
-			   : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden" : status == 404 ? "Not Found"
+			   : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden" : status == 404 ? "Not Found" : status == 503 ? "Service Unavailable"
 			   : status == 405 ? "Method Not Allowed" : "Error";
 	char head[640];
 	int n = snprintf(head, sizeof(head),
@@ -2061,12 +3134,15 @@ static void websocket(struct conn *c, const struct wh_request *q)
 					pthread_mutex_unlock(&clients_lock);
 					free(reply);
 				}
+			} else if (opcode == WH_WS_BINARY) {
+				tx_input(index, payload, plen);
 			}
 			memmove(in, in + used, have - (size_t)used);
 			have -= (size_t)used;
 		}
 	}
 out:
+	tx_client_gone(index, me->gen);
 	pthread_mutex_lock(&clients_lock);
 	me->used = 0;
 	pthread_mutex_lock(&me->lock);
@@ -2081,6 +3157,72 @@ out:
 	pthread_mutex_unlock(&clients_lock);
 }
 
+/* GET /api/iq/N: the N (1..256) latest consecutive whole slices of the ring as they came from the
+ * radio, for measurements made off the unit: a 32-byte header ("W1IQ", u32 version 1, f64 centre
+ * Hz, u32 sample rate, u32 samples, u64 the first slice's completion number), then the samples as
+ * int16 I, Q pairs (14-bit, sign-extended). 503 while no stream runs. */
+static int serve_iq(struct conn *c, const char *arg)
+{
+	unsigned n = (unsigned)strtoul(arg, NULL, 10), i, k;
+	size_t samples, len;
+	uint8_t *out;
+	int16_t *iq;
+	struct live at;
+	uint64_t first = 0;
+	int ok = 0, rc;
+
+	if (n < 1 || n > 256)
+		return respond(c, 400, "text/plain", NULL, "1..256 slices\n", 14);
+	samples = (size_t)n * WEBDSP_SLICE_SAMPLES;
+	len = 32 + samples * 4;
+	if (!(out = malloc(len)))
+		return -1;
+	pthread_mutex_lock(&state_lock);
+	at = live;
+	pthread_mutex_unlock(&state_lock);
+	iq = (int16_t *)(out + 32);
+	pthread_rwlock_rdlock(&ring_lock);
+	if (ring.h && at.streaming) {
+		uint64_t done = ring_completed();
+
+		if (done > n + 2 && n < ring.slices) {
+			first = done - n - 1;
+			ok = 1;
+			for (i = 0; i < n; i++)
+				ok = ok && ring_full(first + i);
+			for (i = 0; ok && i < n; i++) {
+				const uint16_t *w = ring_slice(first + i);
+
+				for (k = 0; k < WEBDSP_SLICE_SAMPLES; k++) {
+					iq[2 * ((size_t)i * WEBDSP_SLICE_SAMPLES + k)] = (int16_t)webdsp_sext14(w[2 * k + 1]);
+					iq[2 * ((size_t)i * WEBDSP_SLICE_SAMPLES + k) + 1] = (int16_t)webdsp_sext14(w[2 * k]);
+				}
+			}
+			/* the slices must not have been overwritten while they were copied */
+			ok = ok && ring_completed() < first + ring.slices;
+		}
+	}
+	pthread_rwlock_unlock(&ring_lock);
+	if (!ok) {
+		free(out);
+		return respond(c, 503, "text/plain", NULL, "no stream\n", 10);
+	}
+	{
+		double centre = (double)at.lo_hz;
+		uint32_t version = 1, rate = at.rate, count = (uint32_t)samples;
+
+		memcpy(out, "W1IQ", 4);
+		memcpy(out + 4, &version, 4);
+		memcpy(out + 8, &centre, 8);
+		memcpy(out + 16, &rate, 4);
+		memcpy(out + 20, &count, 4);
+		memcpy(out + 24, &first, 8);
+	}
+	rc = respond(c, 200, "application/octet-stream", NULL, out, len);
+	free(out);
+	return rc;
+}
+
 /* One request; 0 to go on with the connection, -1 to close it. */
 static int serve(struct conn *c, const struct wh_request *q, const char *body)
 {
@@ -2091,10 +3233,15 @@ static int serve(struct conn *c, const struct wh_request *q, const char *body)
 		return serve_file(c, "index.html", "text/html; charset=utf-8");
 	if (get && !strcmp(q->path, "/app.js"))
 		return serve_file(c, "app.js", "text/javascript; charset=utf-8");
+	if (get && !strcmp(q->path, "/tx.js"))
+		return serve_file(c, "tx.js", "text/javascript; charset=utf-8");
 	if (get && !strcmp(q->path, "/app.css"))
 		return serve_file(c, "app.css", "text/css; charset=utf-8");
 	if (get && !strcmp(q->path, "/favicon.ico"))
 		return respond(c, 204, "image/x-icon", NULL, NULL, 0);
+	if (get && !strcmp(q->path, "/api/login"))
+		return respond_json(c, 200, login_required ? "{\"ok\":true,\"required\":true}" :
+				    "{\"ok\":true,\"required\":false}");
 	if (post && !strcmp(q->path, "/api/login")) {
 		if (wh_json(body, "token", text, sizeof(text)) == 's' && strlen(text) == WH_TOKEN_CHARS &&
 		    wh_same(text, token, WH_TOKEN_CHARS)) {
@@ -2111,9 +3258,12 @@ static int serve(struct conn *c, const struct wh_request *q, const char *body)
 			       "Set-Cookie: w1700k=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0\r\n", "{\"ok\":true}", 11);
 	if (strncmp(q->path, "/api/", 5) && strcmp(q->path, "/ws"))
 		return respond(c, 404, "text/plain", NULL, "not found\n", 10);
-	/* everything from here reads or changes the receiver: it wants the token */
-	if (!wh_authorized(q, token))
+	/* everything from here reads or changes the receiver: with --login it wants the token; a
+	 * browser's request from another site's page is refused either way */
+	if (login_required && !wh_authorized(q, token))
 		return respond_json(c, 401, "{\"ok\":false,\"error\":\"log in with this unit's token\"}");
+	if (!wh_same_origin(q))
+		return respond(c, 403, "text/plain", NULL, "another site's page\n", 20);
 	if (get && !strcmp(q->path, "/ws")) {
 		if (strcasecmp(q->upgrade, "websocket") || !q->ws_key[0])
 			return respond(c, 400, "text/plain", NULL, "a WebSocket is expected here\n", 29);
@@ -2122,6 +3272,8 @@ static int serve(struct conn *c, const struct wh_request *q, const char *body)
 		websocket(c, q);
 		return -1;
 	}
+	if (get && !strncmp(q->path, "/api/iq/", 8))
+		return serve_iq(c, q->path + 8);
 	if ((get && !strcmp(q->path, "/api/status")) || (post && !strcmp(q->path, "/api/cmd"))) {
 		char *reply = command(get ? "{\"op\":\"status\"}" : body, -1);
 		int rc = reply ? respond_json(c, 200, reply) : -1;
@@ -2340,7 +3492,7 @@ int main(int argc, char **argv)
 	struct wr_io io = { NULL, io_ctl, io_sleep, io_now };
 	struct wr_hooks hooks = { NULL, hook_firmware, hook_eeprom, hook_pump_start, hook_pump_stop,
 				  hook_pump_finished, hook_progress, hook_changed };
-	void *(*const threads[])(void *) = { worker_thread, spectrum_thread, demod_thread, mix_thread, mix_thread,
+	void *(*const threads[])(void *) = { worker_thread, tx_thread, spectrum_thread, demod_thread, mix_thread, mix_thread,
 					     gps_thread, stats_thread };
 	unsigned helper = 0;
 	char boot_id[48] = "";
@@ -2361,12 +3513,14 @@ int main(int argc, char **argv)
 			cfg.host_key = argv[++i];
 		else if (!strcmp(argv[i], "--token"))
 			show_token = 1;
+		else if (!strcmp(argv[i], "--login"))
+			login_required = 1;
 		else if (!strcmp(argv[i], "--selftest"))
 			return selftest();
 		else if (!strcmp(argv[i], "--bench"))
 			return bench();
 		else {
-			fprintf(stderr, "usage: w1700k-web [--port N] [--web DIR] [--device DEV] [--bin DIR] [--host-key FILE]\n"
+			fprintf(stderr, "usage: w1700k-web [--port N] [--web DIR] [--device DEV] [--bin DIR] [--host-key FILE] [--login]\n"
 				"       w1700k-web --token | --selftest | --bench\n");
 			return 2;
 		}
@@ -2400,6 +3554,29 @@ int main(int argc, char **argv)
 		live.lo_hz = R.b[R.band].lo_hz;
 		live.rate = R.b[R.band].sample_rate;
 	}
+	webtx_init(&tx.m);
+	{
+		/* a player left running by a web server that went away: stopped (the chain stays as it
+		 * was keyed, playing its null; reloading the radio puts it back) */
+		uint32_t st = 0, stop[1][2] = { { TXP_CTL, 0 } };
+
+		if (!dev_open() && !tx_io(NULL, 0, TXP_CTL, 1, &st) && st == TXP_RUN_MAGIC) {
+			tx_io((const uint32_t (*)[2])stop, 1, 0, 0, NULL);
+			say("tx: a transmitter was left playing; stopped");
+		}
+	}
+	{
+		FILE *f = fopen(WEB_PPM_FILE, "r");
+		double v;
+
+		if (f) {
+			if (fscanf(f, "%lf", &v) == 1 && fabs(v) <= 50)
+				R.ppm = v;
+			fclose(f);
+		}
+	}
+	if (tx_adopt())
+		say("tx: the last web server left chain %d keyed; unkeying it", tx.chain);
 	for (i = 0; i < CLIENTS_MAX; i++) {
 		pthread_mutex_init(&clients[i].lock, NULL);
 		clients[i].efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -2419,6 +3596,15 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	say("listening on port %d (%s identity)", cfg.port, identity_lasting ? "the unit's" : "a passing");
+	if (tx_keyed()) {	/* tx_adopt left unkey_posted set: the feeder keeps off it */
+		struct job *j = calloc(1, sizeof(*j));
+
+		if (j) {
+			snprintf(j->json, sizeof(j->json), "{\"op\":\"tx\",\"on\":false,\"why\":\"the last web server left the chain keyed\"}");
+			j->client = -2;
+			job_post(j);
+		}
+	}
 	for (;;) {
 		int one = 1, conn = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC), full;
 

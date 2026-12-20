@@ -118,14 +118,15 @@ w1700k-led DEVICE --demo [SECONDS] | --show H S B | --status
   only for each change of the LED, so the module can be replaced under it.
   --status prints one {"at":"led",...} line: what it sees, and the look for it.
 
-w1700k-web [--port N] [--web DIR] [--device DEV] [--bin DIR] [--host-key FILE]
+w1700k-web [--port N] [--web DIR] [--device DEV] [--bin DIR] [--host-key FILE] [--login]
 w1700k-web --token | --selftest | --bench
   The unit's own web page (web.c; docs/web.md): an HTTPS server on port 443,
   started by init, that loads, tunes and streams the radio by itself
   (webradio.h, with /usr/sbin/w1700k-firmware-load and mt7996-stream without
   an export), maps the stream ring and computes from it the spectrum frames
   and one demodulated channel's audio (webdsp.h) for the browsers logged in
-  to it. --token prints the token the page asks for and the certificate's
+  to it, and keys the transmitter from them (webtx.h, docs/transmit.md). It answers
+  anyone on the LAN but another site's page; with --login, only the token. --token prints the token the page asks for and the certificate's
   fingerprint, both derived from the unit's ssh host key; --selftest holds the
   NEON down-converter to its plain twin; --bench measures each step.
 

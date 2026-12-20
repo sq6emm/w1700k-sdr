@@ -250,6 +250,10 @@
  * refused; a refused op is its program's status (MT7996_PROBE_CTL_DENIED). */
 #define MT7996_PROBE_OWN_WM_UNLOCK        (MT7996_PROBE_OWN_WM_STATUS + 0x9cu)
 #define   MT7996_PROBE_OWN_WM_UNLOCK_MAGIC 0x4b4c4e55u	/* 'UNLK' */
+/* The transmit unlock: lifts only the guard's transmit refusals (stream/guard.h CTL_DENY_TX: a
+ * chain's TX blocks and detectors, the front end's pins); the eFuse, the semaphores, the MAC's
+ * disables, the wedges and calls outside our image stay refused. Cleared at every start. */
+#define   MT7996_PROBE_OWN_WM_UNLOCK_TX_MAGIC 0x4e555854u	/* 'TXUN' */
 #define MT7996_PROBE_OWN_WM_DENIED        (MT7996_PROBE_OWN_WM_STATUS + 0xa0u)
 /* Our WA's status block (firmware/wa/wa.h), after the WM's and up to the CTL mailbox: 8 words.
  * (It was at +0x80, on top of the WM's radio words.) */
@@ -440,7 +444,45 @@
 #define MT7996_PROBE_CTL_RF_OUT(i)        (MT7996_PROBE_CTL_RF_BASE + 0x10u + 4u * (i))
 #define MT7996_PROBE_CTL_RF_OUT_MAX       16u	/* the RF block ends at 0x0090fe90 */
 
-/* Free in the probe page: 0x0090fe90..0x0090ffff (nothing of ours uses it). */
+/* ------------------------------------------------------------------------
+ * 0x0090fe90: the transmit sample player (firmware/stream/txp.h)
+ *
+ * The host fills the ring (16-bit samples: I in the low byte, Q in the high
+ * byte, each signed; whole words, so two samples a word) and advances WR by
+ * the samples it wrote; the firmware plays them at PERIOD cycles a sample
+ * into ADDR_I and ADDR_Q (a chain's TX LO-leakage words only) and advances RD.
+ * To start: STATE read, RD and WR written (equal, or WR ahead by what the
+ * ring holds), the other words, then CTL = RUN. Anything else in CTL stops it
+ * at its next sample. ZERO (I | Q << 8) is written when the ring runs dry and
+ * when the player stops. Refused (STATE REFUSED, CTL cleared) unless the
+ * guard's transmit refusals are lifted. [ours]
+ * ------------------------------------------------------------------------ */
+#define MT7996_PROBE_TXP_BASE             0x0090fe90u
+#define MT7996_PROBE_TXP_CTL              (MT7996_PROBE_TXP_BASE + 0x00u)
+#define   MT7996_PROBE_TXP_RUN_MAGIC      0x4c505854u	/* 'TXPL' */
+#define MT7996_PROBE_TXP_PERIOD           (MT7996_PROBE_TXP_BASE + 0x04u)	/* 720 MHz cycles a sample */
+#define   MT7996_PROBE_TXP_MIN_PERIOD     720u	/* a sub-step: at most 1 MHz */
+#define MT7996_PROBE_TXP_ADDR_I           (MT7996_PROBE_TXP_BASE + 0x08u)
+#define MT7996_PROBE_TXP_ADDR_Q           (MT7996_PROBE_TXP_BASE + 0x0cu)
+#define MT7996_PROBE_TXP_WR               (MT7996_PROBE_TXP_BASE + 0x10u)	/* host: samples written, ever */
+#define MT7996_PROBE_TXP_RD               (MT7996_PROBE_TXP_BASE + 0x14u)	/* firmware: samples played, ever */
+#define MT7996_PROBE_TXP_UNDERRUNS        (MT7996_PROBE_TXP_BASE + 0x18u)
+#define MT7996_PROBE_TXP_STATE            (MT7996_PROBE_TXP_BASE + 0x1cu)
+#define   MT7996_PROBE_TXP_ST_OFF         0u
+#define   MT7996_PROBE_TXP_ST_RUNNING     1u
+#define   MT7996_PROBE_TXP_ST_STARVED     2u
+#define   MT7996_PROBE_TXP_ST_REFUSED     3u
+#define MT7996_PROBE_TXP_ZERO             (MT7996_PROBE_TXP_BASE + 0x20u)
+#define MT7996_PROBE_TXP_SUBSHIFT         (MT7996_PROBE_TXP_BASE + 0x24u)	/* 2^n interpolation steps a sample, n <= 4 */
+#define MT7996_PROBE_TXP_LATE             (MT7996_PROBE_TXP_BASE + 0x28u)	/* sub-steps more than 4 samples late */
+#define MT7996_PROBE_TXP_WORDS            (MT7996_PROBE_TXP_BASE + 0x2cu)	/* 1..8 consecutive words from each address */
+#define MT7996_PROBE_TXP_END              (MT7996_PROBE_TXP_BASE + 0x40u)
+/* The ring: the gap between the occupancy block and the WM's first pack buffer. */
+#define MT7996_PROBE_TXP_RING             0x0090b900u
+#define MT7996_PROBE_TXP_RING_BYTES       0x1700u
+#define MT7996_PROBE_TXP_RING_SAMPLES     (MT7996_PROBE_TXP_RING_BYTES / 2u)
+
+/* Free in the probe page: 0x0090fed0..0x0090ffff (nothing of ours uses it). */
 
 /* ------------------------------------------------------------------------
  * WA blob slots (WA ILM tail; MCU and WA see the same addresses)

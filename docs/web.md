@@ -24,10 +24,15 @@ ssh root@UNIT w1700k-web --token
 ```
 
 Open `https://UNIT/`. The certificate is the unit's own (self-signed), so the browser warns
-once; its SHA-256 fingerprint is the one printed above. The page then asks for the token,
-keeps it in a cookie (`Secure`, `HttpOnly`, `SameSite=Strict`), and `Log out` forgets it.
-Without the token only the page's three static files are served: every `/api/` request and the
-WebSocket are refused (401).
+once; its SHA-256 fingerprint is the one printed above. Anyone on the network is answered: the
+unit lives on its owner's LAN, and its page can transmit (docs/transmit.md), so keep it there.
+What is refused is a browser's request from another site's page (an `Origin` other than the
+unit's own, 403), so a page elsewhere cannot drive the radio through the owner's browser.
+
+Started with `--login` (`/etc/inittab`), the server asks for the token as well: the page asks
+for it, keeps it in a cookie (`Secure`, `HttpOnly`, `SameSite=Strict`), and `Log out` forgets
+it; without it only the page's static files are served, every `/api/` request and the
+WebSocket refused (401).
 
 The token, the TLS key and the certificate are not stored anywhere. Each is derived
 (HMAC-SHA-256, a label each) from the unit's ssh host key, which provisioning puts into every
@@ -50,7 +55,7 @@ passing identity for that boot.
 | Occupancy | one second of the radio's own occupancy measurement around the centre |
 | Unit | each core's load, the stream's rate, what the spectrum and the demodulator cost |
 
-English and Polish; the choice is kept in the browser.
+The page is in English.
 
 ## What the unit can and cannot do by itself
 
@@ -115,9 +120,10 @@ nothing that makes it transmit, scan or advertise.
 
 ## The interface under the page
 
-For scripts, with the token as a bearer (`curl -k -H "Authorization: Bearer $TOKEN"`):
+For scripts (`curl -k`; with `--login`, the token as a bearer: `-H "Authorization: Bearer $TOKEN"`):
 
 ```
+GET  /api/login                      {"required": true|false}: whether the token is asked for
 POST /api/login {"token": "..."}     sets the cookie; 401 for another token
 POST /api/logout
 GET  /api/status
@@ -134,6 +140,7 @@ GET  /ws                             WebSocket: the same commands as text (an "i
 | `configure` `{band, sample_rate, lo_hz}` | another band, rate or LO (each optional) |
 | `start`, `stop` | the stream |
 | `tune` `{hz}` | the active band's LO |
+| `ppm` `{ppm}` | the radio's crystal error (-50..50, +: fast): every LO is set for it; kept in `/etc/w1700k/ppm` |
 | `gain` `{agc}` or `{lna, lpf}` | AGC, or LNA index 0..4 and LPF index 0..9 |
 | `filter` `{mhz}` | 20, 40, 80, 160 or 320; 0: follow the sample rate again |
 | `spectrum` `{fft, fps}` | 1024..8192 points, 1..30 frames a second |
@@ -145,13 +152,15 @@ GET  /ws                             WebSocket: the same commands as text (an "i
 | `gps_data` | what the receiver last said |
 | `efr32_identify` | the EFR32's firmware |
 | `restart` | stop the stream and restart the unit |
+| `tx`, `txset`, `cw` | the transmitter: [transmit.md](transmit.md) |
 
 Binary frames are little-endian. A spectrum frame: 32 bytes (`u8` 1, `u8` flags, `u16`,
 `u32` sequence, `f64` centre Hz, `u32` sample rate, `u16` bins, `u16` transforms, `u32`,
 `f32` dB of byte 0), then `bins` bytes of the mean and `bins` of the peak, lowest frequency
 first, half a dB a step. An audio frame: 16 bytes (`u8` 2, `u8` mode, `u16` samples, `u32`
 sequence, `u32` gaps so far, `f32` channel level in dBFS), then 16-bit samples at 31,250 Hz.
-Text events: `state`, `progress`, `stats` (once a second), `gps`, `restarting`.
+Text events: `state`, `progress`, `stats` (once a second), `gps`, `restarting`, `tx`.
+`GET /api/iq/N` returns raw samples ([transmit.md](transmit.md)).
 
 ## How it is put together
 
@@ -163,7 +172,8 @@ Text events: `state`, `progress`, `stats` (once a second), `gps`, `restarting`.
 | `webhttp.h`, `webgps.h` | requests, JSON and WebSocket frames; NMEA and BGAPI |
 | `/usr/sbin/w1700k-firmware-load` | a fresh driver and our firmware set onto the radio, the ROM checked first |
 | `/usr/share/w1700k/firmware/` | the set (`make -C firmware`) and its manifest |
-| `/usr/share/w1700k/web/` | the page: `index.html`, `app.js`, `app.css` |
+| `webtx.h` | the transmitter's keying recipe and modulators ([transmit.md](transmit.md)) |
+| `/usr/share/w1700k/web/` | the page: `index.html`, `app.js`, `app.css`, `tx.js` |
 
 `w1700k-web` is started by init and restarted if it ends. `w1700k-web --selftest` holds the
 NEON code to its plain twin on the unit; `--bench` measures each step on samples in memory.

@@ -68,7 +68,7 @@ class WebHttp(unittest.TestCase):
         self.assertEqual(same('Origin: https://192.168.12.83\n'), '1')
         self.assertEqual(same('Origin: https://elsewhere.example\n'), '0', "another site's script in the same browser")
         self.assertEqual(same('Origin: http://192.168.12.83\n'), '0')
-        self.assertEqual(same(''), '1', 'not a browser: it has the token or it has not')
+        self.assertEqual(same(''), '1', 'not a browser')
 
     def test_flat_json(self):
         text = '{"op": "tune", "hz": 5250000000, "agc": true, "keep":false, "x": null, "in": {"hz": 1}, "name": "a\\"b\\\\c"}'

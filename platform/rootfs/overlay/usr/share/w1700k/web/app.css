@@ -71,6 +71,16 @@ dialog pre { background: #0a0d12; padding: 8px; border-radius: 5px; overflow-x: 
 dialog input { width: 100%; margin: 8px 0; }
 @media (max-width: 900px) {
   main { flex-direction: column; overflow-y: auto; }
-  #scope { min-height: 60vh; }
-  aside { width: 100%; border-left: 0; }
+  #scope { flex: none; height: 60vh; }
+  aside { flex: none; width: 100%; border-left: 0; overflow: visible; }
+  header { flex-wrap: wrap; row-gap: 4px; }
+  header .grow { display: none; }
 }
+#boardstats { white-space: nowrap; }
+/* the transmitter (tx.js) */
+button.txbtn { min-width: 9em; }
+button.txbtn.live { background: var(--bad); border-color: var(--bad); color: #fff; }
+button.txkey { width: 100%; padding: .9em; margin-top: .4em; user-select: none; touch-action: none; }
+button.txkey.sel { background: var(--bad); border-color: var(--bad); color: #fff; }
+details.txadv { border-bottom: 0; margin-top: 6px; }
+details.txadv summary { color: var(--dim); font-size: 13px; }

@@ -31,12 +31,20 @@ class Guard(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def judge(self, *ops):
-        """For each (name, a, b, c): True when the guard denies it."""
+    def verdicts(self, *ops):
+        """For each (name, a, b, c): 'run', 'denied' or 'denied-tx'."""
         words = [word if n == 0 else f'{word:x}' for op in ops for n, word in enumerate((*op, 0, 0, 0)[:4])]
         out = subprocess.run([str(self.tool), *words], capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual(len(out), len(ops))
-        return [line == 'denied' for line in out]
+        return out
+
+    def judge(self, *ops):
+        """For each (name, a, b, c): True when the guard denies it."""
+        return [line != 'run' for line in self.verdicts(*ops)]
+
+    def class_of(self, verdict, *ops):
+        for op, got in zip(ops, self.verdicts(*ops)):
+            self.assertEqual(got, verdict, f'{op[0]} ' + ' '.join(f'{w:#x}' for w in op[1:]))
 
     def denied(self, *ops):
         for op, verdict in zip(ops, self.judge(*ops)):
@@ -96,6 +104,17 @@ class Guard(unittest.TestCase):
         for k in range(8, 15):                                  # chip-select k - 8: "BT" is 2, "GPS" 4
             self.denied(('AR', areg(0, k, 0)), ('AW', areg(1, k, 0x10), 0), ('ARMW', areg(2, k, 0), 1, 1), ('APOLL', areg(0, k, 0), 1, 1))
         self.run_(('AR', areg(0, 4, 0)), ('AR', areg(0, TOP, 0)), ('AR', areg(0, 5, 0)), ('AR', areg(0, 7, 0)))
+
+    def test_the_transmit_unlock_lifts_the_transmit_blocks_and_front_end_pins_alone(self):
+        """What makes the radio transmit is CTL_DENY_TX (the transmit unlock lifts it); the eFuse,
+        the semaphores, the MAC's disables, the route grants and the wedges stay CTL_DENY_HAZARD."""
+        for die in range(3):
+            self.class_of('denied-tx', ('AW', areg(die, 0, 0x010), 0x01F823C5), ('ARMW', areg(die, 3, 0x010), 0, 1 << 29),
+                          ('AW', areg(die, TOP, 0x490), 1), ('AW', areg(die, TOP, 0x4A6), 0), ('AW', areg(die, TOP, 0x744), 0xAA800800))
+            self.class_of('denied', ('AW', areg(die, TOP, 0x060), 0), ('AW', areg(die, TOP, 0x664), 0),
+                          ('AR', areg(die, TOP, 0x222)), ('AR', areg(die, 1, 0x5AA)), ('AR', areg(die, 9, 0)))
+        self.class_of('denied', ('W32', 0x70021008, 0x400000C0), ('R32', 0x7C070030), ('W32', 0x820E3000, 0),
+                      ('W32', 0x88009000, 1))
 
     def test_what_the_hosts_own_flows_post_is_run(self):
         """The EEPROM image into our WM's buffer and back (wm.py put_eeprom), a look at the mailbox

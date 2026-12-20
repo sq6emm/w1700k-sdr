@@ -8,31 +8,6 @@ const BAND_NAMES = ['2.4 GHz', '5 GHz', '6 GHz'];
 
 // ---- words ----
 const WORDS = {
-  pl: {
-    offline: 'brak połączenia', online: 'połączono', logout: 'Wyloguj', idle: 'Brak strumienia. Naciśnij Start.',
-    floor: 'Dół', ceiling: 'Góra', fft: 'FFT', fps: 'Klatek/s', peak: 'Szczyt', unzoom: 'Całe pasmo',
-    scopehint: 'Kółko: powiększenie · przeciąganie: przesuw · klik: słuchaj tutaj · dwuklik: ustaw tu środek odbiornika',
-    receiver: 'Odbiornik', load: 'Załaduj radio', start: 'Start', stop: 'Stop', centre: 'Środek (MHz)',
-    rate: 'Próbkowanie', filter: 'Filtr analogowy', follows: 'jak próbkowanie', gain: 'Wzmocnienie', agc: 'ARW',
-    demod: 'Demodulator', off: 'Wył.', frequency: 'Częstotliwość (MHz)', bandwidth: 'Pasmo (Hz)', volume: 'Głośność',
-    keepon: 'Włącz (na stałe)', keepoff: 'Wyłącz (na stałe)', restart: 'Uruchom ponownie',
-    lowpower: 'Radio Bluetooth / Zigbee (EFR32)', identify: 'Identyfikuj', occupancy: 'Zajętość',
-    measure: 'Zmierz 1 s', occhint: 'na rdzeniu DSP radia, obok strumienia', unit: 'Urządzenie',
-    loginhelp: 'Ta strona steruje odbiornikiem, więc wymaga tokenu urządzenia. Odczytaj go przez ssh:', login: 'Zaloguj',
-    notloaded: 'radio nie załadowane', loaded: 'radio załadowane', streaming: 'strumień',
-    needrestart: 'Zmiana zapisana. Port szeregowy pojawi się (lub zniknie) dopiero po ponownym uruchomieniu urządzenia.',
-    nowstate: 'teraz', atstart: 'po starcie', port: 'port', on: 'wł.', offw: 'wył.',
-    gpsoffnote: 'Odbiornik GPS jest wyłączony. „Włącz (na stałe)”, potem ponowne uruchomienie.',
-    efroffnote: 'Radio jest wyłączone (trzymane w resecie). „Włącz (na stałe)”, potem ponowne uruchomienie.',
-    noport: 'Odbiornik ma zasilanie, ale jego portu nie ma w tym uruchomieniu: uruchom urządzenie ponownie.',
-    fix: 'Pozycja', latitude: 'Szerokość', longitude: 'Długość', altitude: 'Wysokość', speed: 'Prędkość',
-    time: 'Czas (UTC)', satsused: 'Satelity w użyciu', sentences: 'Zdania NMEA', nofix: 'brak',
-    gaps: 'przerwy', realtime: 'czas rzeczywisty', lag: 'opóźnienie', core: 'rdzeń', level: 'poziom',
-    restarting: 'Urządzenie uruchamia się ponownie…', confirmrestart: 'Uruchomić urządzenie ponownie?',
-    badtoken: 'To nie jest token tego urządzenia.', locked: 'synteza zamknięta', unlocked: 'SYNTEZA NIE ZAMKNIĘTA',
-    clickaudio: 'Kliknij widmo, aby wybrać częstotliwość', stream: 'strumień', frames: 'klatek/s',
-    dropped: 'pominięte wycinki', listening: 'nasłuch', range: 'zakres',
-  },
   en: {
     online: 'connected', notloaded: 'radio not loaded', loaded: 'radio loaded', streaming: 'streaming',
     needrestart: 'Kept. The serial port appears (or goes) only after the unit restarts.',
@@ -46,10 +21,11 @@ const WORDS = {
     restarting: 'The unit is restarting…', confirmrestart: 'Restart the unit?',
     badtoken: "That is not this unit's token.", locked: 'synthesizer locked', unlocked: 'SYNTHESIZER NOT LOCKED',
     clickaudio: 'Click the spectrum to choose a frequency', stream: 'stream', frames: 'frames/s',
+    fan: 'fan', rpm: 'rpm', boardtemp: 'board', soctemp: 'SoC',
     dropped: 'slices skipped', listening: 'listening', range: 'range',
   },
 };
-let lang = localStorage.getItem('lang') || ((navigator.language || '').startsWith('pl') ? 'pl' : 'en');
+const lang = 'en';   // the page is English only
 const english = {};
 function tr(key) { return (WORDS[lang] && WORDS[lang][key]) || WORDS.en[key] || english[key] || key; }
 function applyLanguage() {
@@ -59,7 +35,6 @@ function applyLanguage() {
     el.textContent = tr(key);
   });
   document.documentElement.lang = lang;
-  $('lang').value = lang;
   showLink();
 }
 function showLink() {
@@ -139,6 +114,7 @@ function connect() {
     else if (msg.event === 'progress') onProgress(msg);
     else if (msg.event === 'stats') onStats(msg);
     else if (msg.event === 'gps') onGps(msg);
+    else if (msg.event === 'tx' && window.txEvent) window.txEvent(msg);
     else if (msg.event === 'restarting') { log(tr('restarting')); $('idle').textContent = tr('restarting'); $('idle').classList.remove('hidden'); }
   };
 }
@@ -160,6 +136,9 @@ $('dologin').addEventListener('click', async (e) => {
   if (r && r.ok) { $('login').close(); $('token').value = ''; $('loginerr').textContent = ''; connect(); }
   else $('loginerr').textContent = tr('badtoken');
 });
+// The server asks for the token only when started with --login: otherwise no log-out button.
+fetch('/api/login', { credentials: 'same-origin' }).then((r) => r.json())
+  .then((j) => { if (j && j.required === false) $('logout').hidden = true; }).catch(() => null);
 $('logout').addEventListener('click', async () => {
   await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => null);
   if (ws) ws.close(); else showLogin();
@@ -180,6 +159,7 @@ function onStatus(s) {
   $('load').disabled = !!r.busy;
   $('idle').classList.toggle('hidden', !!r.streaming);
   if (!r.streaming) $('idle').textContent = r.busy || (r.loaded ? tr('idle') : tr('notloaded') + ' — ' + tr('load'));
+  if (typeof r.ppm === 'number') setValue($('ppm'), String(r.ppm));
   let text = r.loaded ? `<b>${BAND_NAMES[r.band]}</b>` : tr('notloaded');
   if (band) {
     text += ` · <b>${mhz(band.lo_hz)}</b> MHz · <b>${band.sample_rate / 1e6}</b> Msps`;
@@ -238,6 +218,10 @@ document.querySelectorAll('[data-band]').forEach((b) => b.addEventListener('clic
 }));
 function tune(hz) { return run('tune', { hz: Math.round(hz) }); }
 $('lo').addEventListener('change', () => tune(parseFloat($('lo').value) * 1e6));
+$('ppm').addEventListener('change', () => {
+  const v = parseFloat($('ppm').value);
+  if (Number.isFinite(v) && Math.abs(v) <= 50) run('ppm', { ppm: v });
+});
 document.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () => band && tune(band.lo_hz + b.dataset.step * 1e6)));
 $('rate').addEventListener('change', () => band && run('configure', { band: band.band, sample_rate: +$('rate').value, lo_hz: band.lo_hz }));
 $('filter').addEventListener('change', () => run('filter', { mhz: +$('filter').value }));
@@ -388,6 +372,7 @@ function drawSpectrum() {
     sctx.strokeStyle = '#39424e'; sctx.setLineDash([4, 4]);
     sctx.beginPath(); sctx.moveTo(x, 0); sctx.lineTo(x, h); sctx.stroke(); sctx.setLineDash([]);
   }
+  if (window.txDraw) window.txDraw(sctx, w, h);
   if (demod.hz && (demod.on || $('dfreq').value)) {   // the listening channel
     const half = (demod.bandwidth || 10000) / 2;
     let a = demod.hz - half, b = demod.hz + half;
@@ -526,6 +511,12 @@ function onStats(s) {
     cpu.children[i].lastChild.textContent = `${tr('core')} ${i}: ${load}%`;
   });
   $('sysstats').textContent = `${tr('stream')} ${s.stream_msps.toFixed(1)} Msps · ${s.spectrum.fps.toFixed(1)} ${tr('frames')} · FFT ${s.spectrum.fft_ms.toFixed(2)} ms × ${s.spectrum.per_frame} (${tr('core')} ${(s.spectrum.cpu * 100).toFixed(0)}%)`;
+  const b = s.board || {}, parts = [];
+  if (b.fan_rpm != null) parts.push(`${tr('fan')} ${b.fan_rpm} ${tr('rpm')}`);
+  if (b.board_c != null) parts.push(`${tr('boardtemp')} ${b.board_c.toFixed(1)} °C`);
+  if (b.soc_c != null) parts.push(`${tr('soctemp')} ${b.soc_c.toFixed(1)} °C`);
+  $('boardstats').textContent = parts.join(' · ');
+  if (s.tx && window.txStats) window.txStats(s.tx);
   const d = s.demod;
   $('dstats').textContent = d.running
     ? `${tr('realtime')} ${(d.realtime * 100).toFixed(1)}% · ${tr('gaps')} ${d.gaps} · ${tr('dropped')} ${d.skipped} · ${tr('lag')} ${d.lag_ms.toFixed(0)} ms · ${tr('core')} ${(d.cpu * 100).toFixed(0)}%${d.helper_cpu > 0.005 ? ' + ' + (d.helper_cpu * 100).toFixed(0) + '%' : ''} · ${tr('level')} ${d.level_db.toFixed(0)} dBFS` + (audioOn() ? '' : ' · 🔇')
@@ -627,7 +618,6 @@ $('occ').addEventListener('click', async () => {
 });
 document.querySelectorAll('details').forEach((d) => d.addEventListener('toggle', watch));
 document.addEventListener('visibilitychange', watch);
-$('lang').addEventListener('change', () => { lang = $('lang').value; localStorage.setItem('lang', lang); applyLanguage(); if (status) onStatus(status); run('parts').then((r) => r && onParts(r.parts)); });
 window.addEventListener('resize', resize);
 for (const id of ['dbmin', 'dbmax']) if (localStorage.getItem(id)) $(id).value = localStorage.getItem(id);
 if (localStorage.getItem('peak')) $('peak').checked = localStorage.getItem('peak') === 'true';

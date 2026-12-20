@@ -1,0 +1,9 @@
+# Where the unit's own web page may transmit (w1700k-web, docs/transmit.md): one
+# "LOW_HZ HIGH_HZ" range a line, '#' starts a comment. No file: no transmitter.
+#
+# Experimental build: every frequency the synthesizers reach is open (band 0
+# 2078-2750 MHz, bands 1 and 2 4640-7533 MHz). Transmit only into a dummy load, or
+# where your licence allows. To narrow it, for the 13 and 6 cm amateur bands:
+#   2300000000 2450000000
+#   5650000000 5850000000
+1 20000000000

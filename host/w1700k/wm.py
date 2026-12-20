@@ -40,6 +40,9 @@ WA_START_REQ, WA_STARTED = 1, 2
 # image. UNLOCK_MAGIC in the unlock word lifts that until the next load.
 UNLOCK = STATUS + 4 * STATUS_WORDS.index('unlock')
 UNLOCK_MAGIC = 0x4B4C4E55         # 'UNLK'
+# The transmit unlock (probe_page.h MT7996_PROBE_OWN_WM_UNLOCK_TX_MAGIC): lifts only the guard's
+# transmit refusals (a chain's TX blocks, the front end's pins); the eFuse and the wedges stay off.
+UNLOCK_TX_MAGIC = 0x4E555854      # 'TXUN'
 START_TIMEOUT = 5.0
 # Radio commands (firmware/radio/radio_cmd.h).
 RADIO_REQ = STATUS + 4 * STATUS_WORDS.index('radio_req')
@@ -115,8 +118,17 @@ class Wm:
         """Lift the guard on raw programs and calls, until the next load. For development."""
         self.session.ctl([(UNLOCK, UNLOCK_MAGIC)])
 
+    def unlock_tx(self):
+        """Lift the guard's transmit refusals alone, until the next load: raw programs may then enable
+        a chain's transmitter and set the front end's pins. For transmitter work into a load, by an
+        owner licensed for it. Replaces a full unlock."""
+        self.session.ctl([(UNLOCK, UNLOCK_TX_MAGIC)])
+
     def locked(self):
         return self.status()['unlock'] != UNLOCK_MAGIC
+
+    def tx_unlocked(self):
+        return self.status()['unlock'] in (UNLOCK_MAGIC, UNLOCK_TX_MAGIC)
 
     def start_wa(self, timeout=START_TIMEOUT):
         """Have our WM start the WA (firmware/wm/wm.h WM_WA_START) and wait for our WA's main loop.

@@ -4,7 +4,14 @@
  * the headers mark HAZARD because it wedges a die or the MCU until a power cycle.
  *
  * It is a list of what is known to be dangerous, not of everything that could be: a register
- * nobody has understood yet is not on it. Nothing here touches hardware, so the list is tested
+ * nobody has understood yet is not on it.
+ *
+ * A refusal has a class. CTL_DENY_HAZARD (the eFuse, the semaphores, the MAC's disables, a
+ * capture route grant, the accesses that wedge a die) is lifted only by the full unlock.
+ * CTL_DENY_TX (a chain's transmit blocks and detectors, the front end's pins) is lifted by the
+ * full unlock and also by the transmit unlock alone (MT7996_PROBE_OWN_WM_UNLOCK_TX_MAGIC), so an
+ * owner can experiment with the transmitter, into a load and under a licence that allows it,
+ * without taking the eFuse and the wedges off the list. Nothing here touches hardware, so the list is tested
  * as it is on the host (tests/guard_check.c).
  */
 #ifndef STREAM_GUARD_H
@@ -21,6 +28,9 @@
 #include "hw/mt7996/probe_page.h"
 #include "hw/mt7996/secure.h"
 
+#define CTL_DENY_HAZARD	1	/* lifted only by the full unlock */
+#define CTL_DENY_TX	2	/* lifted by the full unlock or the transmit unlock */
+
 /* An MCU address a host's program does not reach: `write` with the bits `set` it would set. */
 static int ctl_mmio_denied(uint32_t addr, int write, uint32_t set)
 {
@@ -29,17 +39,17 @@ static int ctl_mmio_denied(uint32_t addr, int write, uint32_t set)
 	 * semaphores (conn.h: a read is an acquire, and semaphore 12 held by a stranger ends every
 	 * A-die access): neither read nor written. */
 	if (addr - MT7996_EFUSE_CTRL_BASE < 0x1000u || addr - MT7996_CONN_SEMA_BASE < 0x400u)
-		return 1;
+		return CTL_DENY_HAZARD;
 	if (!write)
 		return 0;
 	/* The MAC's transmit and receive disables: the radio code's alone (radio.c). */
 	if (addr == MT7996_LMAC_ARB_SCR(0) || addr == MT7996_LMAC_ARB_SCR(1) || addr == MT7996_LMAC_ARB_SCR(2))
-		return 1;
+		return CTL_DENY_HAZARD;
 	/* A capture route grant (cap_route.h HAZARD: the MCU hangs). */
 	if (addr == MT7996_CAP_ROUTE(0x00) || addr == MT7996_CAP_ROUTE(0x08))
-		return set != 0;
+		return set != 0 ? CTL_DENY_HAZARD : 0;
 	if (addr == MT7996_CAP_ROUTE(0x04))
-		return (set & 0x00ffffffu) != 0;
+		return (set & 0x00ffffffu) != 0 ? CTL_DENY_HAZARD : 0;
 	return 0;
 }
 
@@ -51,20 +61,23 @@ static int ctl_adie_denied(uint32_t reg, int write, uint32_t set, int whole, uin
 	/* A raw chip-select: the "BT" and "GPS" selects are reached no other way, and a read of
 	 * the latter blanks a die (adie.h HAZARDS). */
 	if (k >= MT7996_PROBE_CTL_AREG_K_RAW_CS && k < ADIE_K_TOP)
-		return 1;
+		return CTL_DENY_HAZARD;
 	if (!write)	/* adie.h HAZARDS: reads that wedge a die's SPI until a power cycle */
-		return (k == ADIE_K_TOP && index - 0x200u < 0x100u) || (k == 1 && index == 0x5aau);
+		return (k == ADIE_K_TOP && index - 0x200u < 0x100u) || (k == 1 && index == 0x5aau) ? CTL_DENY_HAZARD : 0;
 	if (k < ADIE_NUM_K_WF)	/* a chain's transmit blocks and transmit detectors (rfmodes.h) */
 		return index == ADIE_CHAIN_EN &&
-		       (set & (ADIE_CHAIN_EN_TX_MASK | ADIE_CHAIN_EN_TXDET_A | ADIE_CHAIN_EN_TXDET_B)) != 0;
-	/* TOP: the external front end's and antenna switches' pins (adie.h, mt7976.h), and the
-	 * two words whose zeroing makes an MT7977 keep no later write (adie.h HAZARDS). */
+		       (set & (ADIE_CHAIN_EN_TX_MASK | ADIE_CHAIN_EN_TXDET_A | ADIE_CHAIN_EN_TXDET_B)) != 0 ? CTL_DENY_TX : 0;
+	/* TOP: the two words whose zeroing makes an MT7977 keep no later write (adie.h HAZARDS),
+	 * and the external front end's and antenna switches' pins (adie.h, mt7976.h). */
+	if (whole && !value && (index == 0x060u || index == 0x664u))
+		return CTL_DENY_HAZARD;
 	if ((index >= ADIE_TOP_FEM_490 && index <= ADIE_TOP_FEM_4A6) || index == MT7976_TOP_FEM)
-		return 1;
-	return whole && !value && (index == 0x060u || index == 0x664u);
+		return CTL_DENY_TX;
+	return 0;
 }
 
-/* Whether a raw op {op, a, b, cc} of a host's program is one the guard keeps from it. */
+/* Whether a raw op {op, a, b, cc} of a host's program is one the guard keeps from it: 0, or the
+ * refusal's class (CTL_DENY_*). */
 static int ctl_denied(uint32_t op, uint32_t a, uint32_t b, uint32_t cc)
 {
 	switch (HW_GET(MT7996_PROBE_CTL_OP_CODE, op)) {

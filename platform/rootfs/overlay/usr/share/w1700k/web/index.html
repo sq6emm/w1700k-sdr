@@ -13,8 +13,8 @@
   <h1>W1700K SDR</h1>
   <div id="summary" class="summary"></div>
   <div class="grow"></div>
+  <span id="boardstats" class="summary" title="NCT7802 fan 1 and local sensor; SoC thermal zone 0"></span>
   <span id="link" class="pill off" data-t="offline">offline</span>
-  <select id="lang" title="Language"><option value="en">EN</option><option value="pl">PL</option></select>
   <button id="logout" data-t="logout">Log out</button>
 </header>
 
@@ -75,6 +75,8 @@
         <span><input id="agc" type="checkbox"> <span data-t="agc">AGC</span></span></label>
       <label class="field"><span>LNA <output id="lnav"></output></span><input id="lna" type="range" min="0" max="4" value="2"></label>
       <label class="field"><span>LPF <output id="lpfv"></output></span><input id="lpf" type="range" min="0" max="9" value="5"></label>
+      <label class="field" title="the radio's 40 MHz crystal error (+: it runs fast); every LO is set for it, so the frequencies shown, received and sent are true. Measure it on a signal you know."><span>Crystal correction (ppm)</span>
+        <input id="ppm" type="number" step="0.01" min="-50" max="50" inputmode="decimal"></label>
       <div id="locks" class="hint"></div>
     </details>
 
@@ -96,6 +98,58 @@
       <label class="field"><span data-t="volume">Volume</span><input id="volume" type="range" min="0" max="100" value="60"></label>
       <div class="meter"><div id="level"></div></div>
       <div id="dstats" class="hint"></div>
+    </details>
+
+    <details open id="txpanel">
+      <summary>Transmitter</summary>
+      <div id="txrules" class="hint"></div>
+      <div class="row modes" id="txmodes">
+        <button data-txmode="cw">CW</button><button data-txmode="usb">USB</button><button data-txmode="lsb">LSB</button>
+        <button data-txmode="am">AM</button><button data-txmode="fm">FM</button>
+        <button data-txmode="tone">Tone</button><button data-txmode="twotone">2-tone</button><button data-txmode="iq">I/Q</button>
+      </div>
+      <label class="field"><span>TX frequency (MHz)</span>
+        <input id="txfreq" type="number" step="0.000001" inputmode="decimal"></label>
+      <label class="field"><span>Offset from centre (Hz)</span>
+        <input id="txoffset" type="number" step="100" value="0" min="-20000" max="20000"></label>
+      <label class="field"><span>Power <output id="txpowerv"></output></span>
+        <input id="txpower" type="range" min="-60" max="0" step="2" value="-12"></label>
+      <label class="field tx-voice"><span>Mic gain <output id="txmicv"></output></span>
+        <input id="txmic" type="range" min="-20" max="30" value="0"></label>
+      <label class="field tx-fm"><span>FM deviation (Hz)</span>
+        <input id="txdev" type="number" step="100" value="2500" min="100" max="5000"></label>
+      <label class="field tx-tone"><span>Tone (Hz)</span>
+        <input id="txtone" type="number" step="10" value="1000" min="-20000" max="20000"></label>
+      <div class="tx-iq">
+        <label class="field"><span>I/Q file (WAV, stereo 16-bit, 48 kHz)</span><input id="txfile" type="file" accept=".wav,audio/wav"></label>
+        <label><input id="txloop" type="checkbox" checked> loop</label>
+      </div>
+      <div class="tx-cw">
+        <label class="field"><span>Text to send</span><input id="cwtext" type="text" value="VVV DE SQ6EMM"></label>
+        <div class="row">
+          <label><span>WPM</span> <input id="cwwpm" type="number" value="18" min="5" max="60" style="width:4em"></label>
+          <label><input id="cwrepeat" type="checkbox"> repeat (beacon)</label>
+          <button id="cwsend">Send</button><button id="cwclear">Stop text</button>
+        </div>
+        <button id="cwkey" class="txkey">Key (hold; or hold the ` key)</button>
+      </div>
+      <div class="meter" title="Modulator peak"><div id="txlevel"></div></div>
+      <div class="row">
+        <button id="txon" class="txbtn">Transmit</button>
+        <label title="hear the morse you key"><input id="txside" type="checkbox" checked> sidetone</label>
+        <label title="dither the 8-bit samples (a flatter floor, no quantization spurs)"><input id="txdither" type="checkbox"> dither</label>
+      </div>
+      <div id="txstate" class="hint"></div>
+      <details class="txadv">
+        <summary>Advanced: I/Q balance</summary>
+        <div class="row"><label title="the Q path's gain against I, with the sign that cancels the chain's error">I/Q gain <output id="txiqgv"></output></label>
+          <span class="grow"></span><input id="txiqg" type="range" min="-3" max="3" step="0.05" value="0"></div>
+        <div class="row"><label title="the Q path's phase against I, with the sign that cancels the chain's error">I/Q phase <output id="txiqpv"></output></label>
+          <span class="grow"></span><input id="txiqp" type="range" min="-20" max="20" step="0.1" value="0"></div>
+        <div class="row"><button id="txiqreset">No correction</button></div>
+        <div class="hint">Lowers the opposite sideband (the image) of a chain whose I and Q are not quite equal: tune both for the least image on a receiver that is not this unit. The unit's own receiver has an image of its own at the same place.</div>
+      </details>
+      <div class="note">Transmits from chain 1 of the band the receiver is on (2.4 GHz: the MT7976; 5 and 6 GHz: the MT7977s). Keying takes 1-3 s: the unit checks with its own receiver that the chain transmits and nulls its carrier. Only into a load or an antenna you are licensed for.</div>
     </details>
 
     <details>
@@ -152,5 +206,6 @@
   </form>
 </dialog>
 <script src="app.js"></script>
+<script src="tx.js"></script>
 </body>
 </html>

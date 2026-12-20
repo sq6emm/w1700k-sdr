@@ -43,6 +43,16 @@ class WebRadio(unittest.TestCase):
                 seen.append(line.strip())
         return got
 
+    def test_a_crystal_correction_tells_the_synthesizer_the_corrected_lo_and_the_page_the_true_one(self):
+        got = self.steps('load:0', 'ppm:-3', 'tune:2400000000', 'state', 'ppm:0', 'tune:2400000000')
+        line, seen = got[2]
+        self.assertEqual(line, 'tune:2400000000 rc=0 refused=0 err=')
+        hw = int(seen[0].split()[-1])
+        self.assertAlmostEqual(hw, 2400000000 / (1 - 3e-6), delta=2)      # 7.2 kHz higher: the crystal is slow
+        state = json.loads(got[3][0].partition(' ')[2])
+        self.assertAlmostEqual(state['bands'][0]['lo_hz'], 2400000000, delta=2)
+        self.assertEqual(got[5][1], ['wm: rf tune band 0 2400000000'])
+
     def test_a_load_brings_every_band_up_and_the_active_one_last(self):
         (line, seen), (eeprom, _), (state, _) = self.steps('load:2', 'eeprom', 'state')
         self.assertEqual(line, 'load:2 rc=0 refused=0 err=')

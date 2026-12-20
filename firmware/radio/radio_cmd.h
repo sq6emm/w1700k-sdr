@@ -53,6 +53,11 @@
 #define RADIO_OP_STREAM		8u
 #define RADIO_OP_RATE		9u
 #define RADIO_OP_DCOC		10u
+#define RADIO_OP_TX_ENABLE	11u	/* band: clear TX_DIS, MAC TX path on */
+#define RADIO_OP_TX_DISABLE	12u	/* band: set TX_DIS, MAC TX path off */
+#define RADIO_OP_TX_POWER	13u	/* band power_dbm: per-band TX power table */
+#define RADIO_OP_TX_START	14u	/* band: arm WFDMA TX ring, first frame */
+#define RADIO_OP_TX_INJECT	15u	/* band n_desc: inject N descriptors from WM_RADIO_TX_DESC */
 
 #define RADIO_SELFTEST_MAGIC	0x52414449u	/* 'RADI' */
 

@@ -7,6 +7,7 @@
      "firmware_dir": "<repo>/firmware/build",
      "unknown_rom": false,
      "raw_access": false,
+     "tx_access": false,
      "export": {"interface": "eth1", "src_ip": "10.77.0.1", "dst_ip": "10.77.0.10",
                 "dst_mac": null, "port": 7700, "ports": 8, "link_mbps": null, "packing": null,
                 "piece": null, "service": "/w1700k-stream"}}
@@ -24,7 +25,10 @@ how many channels a stream has before it starts; null where the stream goes to a
 it is written for (radio.py: a load reads the ROM first and refuses any other): for studying a new
 hardware revision, and at that radio's risk. raw_access true unlocks our WM after every load
 (wm.py): its guard then no longer keeps raw programs and calls from the registers that could make
-the radio transmit, program an eFuse or wedge a die. For development.
+the radio transmit, program an eFuse or wedge a die. For development. tx_access true lifts only the
+guard's transmit refusals after every load (wm.py unlock_tx): raw programs may enable a chain's
+transmitter and set the front end's pins, while the eFuse and the accesses that wedge a die stay
+refused. For transmitter work into a load, by an owner whose licence allows it.
 """
 import ipaddress
 import json
@@ -80,6 +84,7 @@ class Config:
     firmware_dir: Path = REPO / 'firmware' / 'build'
     unknown_rom: bool = False         # load onto a radio whose ROM the firmware is not written for
     raw_access: bool = False          # unlock our WM after a load: raw programs and calls reach anything
+    tx_access: bool = False           # lift only the guard's transmit refusals after a load
     export: ExportConfig = field(default_factory=ExportConfig)
 
 
@@ -103,7 +108,7 @@ def parse(data):
     """A Config from the decoded JSON object, validated."""
     if not isinstance(data, dict):
         raise ConfigError('the configuration must be a JSON object')
-    unknown = sorted(set(data) - {'unit', 'eeprom', 'firmware_dir', 'unknown_rom', 'raw_access', 'export'})
+    unknown = sorted(set(data) - {'unit', 'eeprom', 'firmware_dir', 'unknown_rom', 'raw_access', 'tx_access', 'export'})
     if unknown:
         raise ConfigError(f'unknown keys {unknown}')
     config = Config()
@@ -111,7 +116,7 @@ def parse(data):
         config = replace(config, unit=_section(UnitConfig, data['unit'], 'unit'))
     if 'export' in data:
         config = replace(config, export=_section(ExportConfig, data['export'], 'export'))
-    for key in ('unknown_rom', 'raw_access'):
+    for key in ('unknown_rom', 'raw_access', 'tx_access'):
         if key in data:
             if not isinstance(data[key], bool):
                 raise ConfigError(f'{key}: expected true or false')

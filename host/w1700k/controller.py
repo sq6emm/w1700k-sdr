@@ -713,6 +713,10 @@ class Controller:
             w.unlock()
             self._log('warn', 'our WM is unlocked, as the configuration says (raw_access): raw programs and calls '
                               'reach anything, what could transmit and the eFuse included')
+        elif self.config.tx_access:
+            w.unlock_tx()
+            self._log('warn', 'the transmit guard of our WM is lifted, as the configuration says (tx_access): raw '
+                              'programs may enable a transmitter and the front end; the eFuse stays refused')
         self._progress('bringing the radio up', 0.3)
         w.put_eeprom(eeprom)
         self._command('bringup')

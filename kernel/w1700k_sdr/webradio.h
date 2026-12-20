@@ -128,7 +128,19 @@ struct wr {
 	int refused;			/* ... and whether it was only turned down: nothing changed */
 	char boot_id[48];
 	char stream_end[96];		/* how the last stream ended */
+	double ppm;			/* the radio's crystal error: every LO is set for it (wr_hw_hz) */
 };
+
+/* A frequency as the synthesizer must be told it, the crystal being r->ppm off; and back. */
+static inline int64_t wr_hw_hz(const struct wr *r, int64_t hz)
+{
+	return r->ppm ? (int64_t)llround((double)hz / (1 + r->ppm * 1e-6)) : hz;
+}
+
+static inline int64_t wr_true_hz(const struct wr *r, int64_t hw)
+{
+	return r->ppm ? (int64_t)llround((double)hw * (1 + r->ppm * 1e-6)) : hw;
+}
 
 static const int64_t wr_lo_range[WR_BANDS][2] = {
 	{ 2070000000LL, 2750000000LL }, { 4640000000LL, 8000000000LL }, { 4640000000LL, 8000000000LL },
@@ -689,6 +701,7 @@ static inline int wr_do_load(struct wr *r)
 	static uint8_t image[WR_EEPROM_BYTES];
 	char why[WR_ERR] = "";
 	int seq[WR_BANDS], n = 0, b, i;
+	int64_t hw;
 
 	if (r->streaming && wr_stop_stream(r))
 		return -1;
@@ -725,11 +738,12 @@ static inline int wr_do_load(struct wr *r)
 		if (wr_rf_filter(r, b, bd->filter_mhz))	/* before SETUP's DC-offset calibration */
 			return -1;
 		bd->relocks++;
-		if (wr_radio(r, WR_OP_SETUP, (uint32_t)b, (uint32_t)bd->lo_hz, (uint32_t)((uint64_t)bd->lo_hz >> 32),
+		hw = wr_hw_hz(r, bd->lo_hz);
+		if (wr_radio(r, WR_OP_SETUP, (uint32_t)b, (uint32_t)hw, (uint32_t)((uint64_t)hw >> 32),
 			     (uint32_t)code) ||
 		    wr_radio(r, WR_OP_CAPTURE, (uint32_t)b, (uint32_t)code, 0, 0))
 			return -1;
-		bd->lo_hz = wr_actual_lo(b, bd->lo_hz);
+		bd->lo_hz = wr_true_hz(r, wr_actual_lo(b, hw));
 		bd->agc = 1;
 		bd->lna = bd->lpf = -1;
 		wr_set_ready(r, b, 1);
@@ -851,7 +865,7 @@ static inline int wr_start_stream(struct wr *r)
 static inline int wr_do_tune(struct wr *r, int band, int64_t hz)
 {
 	int64_t actual = 0;
-	int rc = wr_rf_tune(r, band, hz, &actual);
+	int rc = wr_rf_tune(r, band, wr_hw_hz(r, hz), &actual);
 
 	if (rc < 0)
 		return -1;
@@ -861,7 +875,7 @@ static inline int wr_do_tune(struct wr *r, int band, int64_t hz)
 			 "power-cycle the unit", band, hz / 1e6);
 		return wr_fail(r, "%s", r->error);
 	}
-	r->b[band].lo_hz = actual;
+	r->b[band].lo_hz = wr_true_hz(r, actual);
 	r->b[band].locked = 1;
 	return 0;
 }
@@ -1151,8 +1165,8 @@ static inline void wr_state_json(const struct wr *r, struct wr_text *t)
 {
 	int b;
 
-	wr_put(t, "{\"loaded\":%s,\"band\":%d,\"streaming\":%s,\"filter_follows_rate\":%s,\"busy\":", wr_tri(r->loaded),
-	       r->band, wr_tri(r->streaming), wr_tri(r->filter_follows));
+	wr_put(t, "{\"loaded\":%s,\"band\":%d,\"streaming\":%s,\"ppm\":%.3f,\"filter_follows_rate\":%s,\"busy\":", wr_tri(r->loaded),
+	       r->band, wr_tri(r->streaming), r->ppm, wr_tri(r->filter_follows));
 	if (r->busy[0])
 		wr_put_string(t, r->busy);
 	else

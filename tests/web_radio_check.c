@@ -15,6 +15,7 @@
  *   refuse-stream      the model acknowledges the next STREAM command at once: refused
  *   end-stream         the model's pump ends by itself
  *   bad-eeprom         the calibration partition holds something else
+ *   ppm:PPM            the crystal is PPM off from now on (atof)
  *
  * For tests/test_web_radio.py.
  */
@@ -318,6 +319,10 @@ int main(int argc, char **argv)
 			q.what = WR_GAIN;
 			q.lna = (int)field(&p);
 			q.lpf = (int)field(&p);
+		} else if (!strncmp(step, "ppm:", 4)) {
+			r.ppm = atof(step + 4);
+			printf("> %s\n", step);
+			continue;
 		} else if (!strncmp(step, "filter:", 7)) {
 			q.what = WR_FILTER;
 			q.mhz = (int)field(&p);

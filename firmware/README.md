@@ -115,6 +115,9 @@ such a revision and at that radio's risk.
   (expanded by our WM's builder, `radio/rfctl.c`) and raw ops (MMIO and A-die SPI reads and
   writes, delays, polls) for development and register discovery. A slice never waits, so a
   retune does not stall a 320 Msps stream.
+- `txp.h`: the transmitter's player, run between slices like the control programs: it feeds
+  48 kHz I/Q from a ring the unit's web server fills into the TX LO words of the keyed chain,
+  4 steps a sample ([docs/transmit.md](../docs/transmit.md)).
 - `packer.c` and `pack.S`, linked into the WA at `0x1001a400`: 28-bit packing, 8 words to 7,
   so 320 Msps fits one 10 GbE link; the producer raises the WA through a soft-interrupt slot.
 - `layout.h`: every fixed address and protocol word; `blob.py`: the compile/link recipe and the

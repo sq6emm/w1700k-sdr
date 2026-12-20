@@ -33,7 +33,8 @@
  * and the accesses the headers mark HAZARD because they wedge a die or the MCU until a power
  * cycle. A posted program's raw ops are judged before they run (ctl_denied) and such an op ends
  * the program with MT7996_PROBE_CTL_DENIED (which ops: guard.h), unless the host has unlocked the WM
- * (MT7996_PROBE_OWN_WM_UNLOCK: for development, until the next load). The firmware's own
+ * (MT7996_PROBE_OWN_WM_UNLOCK: for development, until the next load; its transmit unlock lifts
+ * the transmit refusals alone, ctl_lifted). The firmware's own
  * programs, an RF op's, are not judged: they are ours. This keeps a mistake out; it is no wall
  * against the host, which loads the firmware and can unlock it.
  */
@@ -46,6 +47,7 @@
 #include "adie_spi.h"
 #include "guard.h"
 #include "occ.h"
+#include "txp.h"
 #include "../radio/rfctl.h"
 
 struct ctl {
@@ -64,6 +66,7 @@ struct ctl {
 	 * status word and busy bit. `word`: what an op of two transactions keeps between them. */
 	uint32_t spi, spi_from, spi_status, spi_busy, word;
 	struct occ occ;			/* occupancy beside the stream (occ.h), a step once in 1024 idle calls */
+	struct txp txp;			/* the transmit sample player (txp.h), every call */
 };
 #define CTL_SPI_SEMA	1u	/* waiting for the semaphore */
 #define CTL_SPI_BUSY	2u	/* started, the semaphore held */
@@ -355,6 +358,14 @@ static int ctl_unlocked(void)
 	return R32(MT7996_PROBE_OWN_WM_UNLOCK) == MT7996_PROBE_OWN_WM_UNLOCK_MAGIC;
 }
 
+/* Whether a refusal of class `deny` (guard.h CTL_DENY_*) is lifted: the full unlock lifts every
+ * one, the transmit unlock the transmit ones alone. */
+static int ctl_lifted(int deny)
+{
+	return ctl_unlocked() ||
+	       (deny == CTL_DENY_TX && R32(MT7996_PROBE_OWN_WM_UNLOCK) == MT7996_PROBE_OWN_WM_UNLOCK_TX_MAGIC);
+}
+
 /* One op of the posted program, at `at`. */
 static uint32_t ctl_op(struct ctl *c, uint32_t t0, uint32_t at, uint32_t *res)
 {
@@ -362,7 +373,9 @@ static uint32_t ctl_op(struct ctl *c, uint32_t t0, uint32_t at, uint32_t *res)
 
 	if (HW_GET(MT7996_PROBE_CTL_OP_CODE, op) == MT7996_PROBE_CTL_OP_RF)
 		return ctl_rf(c, t0, a, b, cc, res);
-	if (ctl_denied(op, a, b, cc) && !ctl_unlocked())
+	int deny = ctl_denied(op, a, b, cc);
+
+	if (deny && !ctl_lifted(deny))
 		return MT7996_PROBE_CTL_DENIED;
 	return ctl_exec(c, op, a, b, cc, res);
 }
@@ -422,8 +435,10 @@ static void ctl_run(struct ctl *c, uint32_t t0);
  */
 static void ctl_step(struct ctl *c)
 {
-	uint32_t t0 = rdcycle(), v;
+	uint32_t t0, v;
 
+	txp_step(&c->txp);
+	t0 = rdcycle();
 	if (!c->active) {
 		v = R32(MT7996_PROBE_CTL_REQ);
 		if (!(++c->calls & 1023)) {
@@ -516,6 +531,7 @@ static void ctl_init(struct ctl *c)
 	c->rate_chunk = 0;
 	c->rate_at = rdcycle64();
 	occ_init(&c->occ);
+	txp_init(&c->txp);
 	if (R32(MT7996_PROBE_CTL_ACK) != c->req) {
 		R32(MT7996_PROBE_CTL_STATUS) = MT7996_PROBE_CTL_NOT_RUN;
 		asm volatile("fence" ::: "memory");

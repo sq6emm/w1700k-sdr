@@ -36,7 +36,7 @@ register against a trace of MediaTek's own firmware, and takes its commands
 ## Without a host: the unit's own web page
 
 The unit also serves a page of its own at `https://UNIT/` (self-signed
-certificate; the token is `ssh root@UNIT w1700k-web --token`): the receiver's
+certificate; open to the LAN, a token with `--login`, docs/web.md): the receiver's
 controls, a spectrum and waterfall of the whole captured band on each of the
 three bands, an AM/FM/SSB demodulator with audio in the browser, the GPS
 receiver and the Bluetooth/Zigbee radio. Everything is worked out on the
