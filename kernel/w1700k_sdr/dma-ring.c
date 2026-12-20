@@ -410,6 +410,11 @@ int sdr_dma_tx_submit(struct sdr_dma_ring *ring, const void *packet, size_t byte
 	return 0;
 }
 
+u32 sdr_dma_tx_queued(const struct sdr_dma_ring *ring)
+{
+	return ring ? ring->queued : 0;
+}
+
 int sdr_dma_tx_reap(struct sdr_dma_ring *ring)
 {
 	u32 index, count, i;

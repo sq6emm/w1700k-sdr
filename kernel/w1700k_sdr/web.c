@@ -41,6 +41,7 @@
  */
 #include "client.h"
 #include <arpa/inet.h>
+#include <linux/sock_diag.h>
 #include <dirent.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1555,6 +1556,12 @@ static struct {
 	int hop_hold;			/* the hops are HOLD programs (1), or full tunes (0) */
 	int looping;			/* txloop: the player plays a test signal of its own, the feeder keeps off */
 	uint32_t hop_status;		/* the last HOLD program's failure, 0 none */
+	int streaming;			/* txstream: I/Q from the network, played by DSP core 0 (tx_stream) */
+	double st_rate;			/* its sample rate */
+	unsigned st_port;
+	uint64_t st_rx, st_pushed, st_drops;	/* bytes taken in, bytes into the radio, datagrams the socket lost */
+	uint32_t st_under, st_played;	/* samples played as the null for want of data; slots played */
+	char st_from[48];		/* who sends */
 } tx = { .lock = PTHREAD_MUTEX_INITIALIZER, .owner = -1, .chain = 1, .power_db = -10, .timeout_s = TX_TIMEOUT_S };
 
 static int worker_client = -1;
@@ -1565,7 +1572,7 @@ static int tx_hopping(void)
 	int h;
 
 	pthread_mutex_lock(&tx.lock);
-	h = tx.hopping;
+	h = tx.hopping || tx.streaming;	/* the worker is busy with either */
 	pthread_mutex_unlock(&tx.lock);
 	return h;
 }
@@ -1743,6 +1750,8 @@ static int tx_key(int band, int chain, unsigned pa, char *err, size_t len)
 }
 
 /* The chain back as it was (worker only): the player stopped, every word kept put back. */
+static void tx_stream_halt(void);
+
 static void tx_restore(void)
 {
 	uint32_t ops[WR_CTL_MAX][4], stop[1][2] = { { TXP_CTL, 0 } };
@@ -1750,6 +1759,7 @@ static void tx_restore(void)
 	unsigned j, m = 0;
 
 	tx_io((const uint32_t (*)[2])stop, 1, 0, 0, NULL);
+	tx_stream_halt();	/* DSP core 0's player too, which would write over the words put back */
 	nap(0.005);	/* the player writes its null at its next sample and stops */
 	pthread_mutex_lock(&tx.lock);
 	for (j = tx.nsaved; j-- > 0 && m < WR_CTL_MAX; m++) {
@@ -2290,6 +2300,475 @@ static int tx_command(const char *json, char *err, size_t len)
  * through tx_request_unkey, which the loop watches. The carrier null is not calibrated here (the
  * transmitting band is not the one received): what leaks of the LO is on the column anyway.
  */
+/* DSP core 0 out of its stream player and the WM's transmit stream off, wherever they stand: on
+ * every end of a stream and on every unkey (a stream that outlived its web server included). The
+ * core's memory only while it runs (touching it held in reset hangs the bus). */
+static void tx_stream_halt(void)
+{
+	uint32_t ops[4][4] = {
+		{ WR_C_R32, DSP_ENABLE, 0, 0 }, { WR_C_R32, DSP_RESET, 0, 0 },
+		{ WR_C_R32, DSP0, 0, 0 }, { WR_C_R32, DSP0 + DSP_STATE, 0, 0 },
+	}, res[4], w[1][2] = { { TXS_CTL, 0 } };
+	char err[WR_ERR];
+
+	if (!tx_program((const uint32_t (*)[4])ops, 4, res, err, sizeof(err)) && (res[0] & 1) && !(res[1] & 1) &&
+	    res[2] == DSP_MAGIC && res[3] == 1) {
+		uint32_t stop[1][4] = { { WR_C_W32, DSP0 + DSP_TXS_STOP, 1, 0 } };
+
+		tx_program((const uint32_t (*)[4])stop, 1, NULL, err, sizeof(err));
+	}
+	nap(0.002);	/* the player sees STOP at its next sample (a slot at most: 0.5 ms at 8 MS/s) */
+	tx_io((const uint32_t (*)[2])w, 1, 0, 0, NULL);
+}
+
+/* A datagram's n pairs (cs8, or cs16 scaled to 8 bits) into cs8 at out; with skew, I four samples
+ * late and Q through h (Q14, 4 - d late). xi and xq hold the last 4 and 7 samples before the n,
+ * kept for the next call. Integers a block at a time, so the compiler vectorizes it: at 8 MS/s
+ * one A53 has 125 ns a sample for the socket, this and the copy. */
+__attribute__((optimize("O3")))
+static void txs_convert(const uint8_t *in, size_t n, int cs16, int skew, const int16_t *h, int16_t *xi, int16_t *xq,
+			uint8_t *out)
+{
+	static int32_t q[32768];
+	size_t i;
+	unsigned k;
+
+	if (cs16)
+		for (i = 0; i < n; i++) {
+			int16_t a, b;
+
+			memcpy(&a, in + 4 * i, 2);
+			memcpy(&b, in + 4 * i + 2, 2);
+			xi[4 + i] = (int16_t)((a + 128) >> 8);
+			xq[7 + i] = (int16_t)((b + 128) >> 8);
+		}
+	else
+		for (i = 0; i < n; i++) {
+			xi[4 + i] = (int8_t)in[2 * i];
+			xq[7 + i] = (int8_t)in[2 * i + 1];
+		}
+	if (skew) {
+		for (i = 0; i < n; i++)
+			q[i] = 1 << 13;
+		for (k = 0; k < 8; k++)
+			for (i = 0; i < n; i++)
+				q[i] += h[k] * xq[7 + i - k];
+		for (i = 0; i < n; i++) {
+			int32_t x = xi[i], y = q[i] >> 14;	/* xi[i]: the I of four samples before */
+
+			x = x > 127 ? 127 : x < -127 ? -127 : x;
+			y = y > 127 ? 127 : y < -127 ? -127 : y;
+			out[2 * i] = (uint8_t)x;
+			out[2 * i + 1] = (uint8_t)y;
+		}
+	} else
+		for (i = 0; i < n; i++) {
+			int32_t x = xi[4 + i], y = xq[7 + i];
+
+			x = x > 127 ? 127 : x < -127 ? -127 : x;
+			y = y > 127 ? 127 : y < -127 ? -127 : y;
+			out[2 * i] = (uint8_t)x;
+			out[2 * i + 1] = (uint8_t)y;
+		}
+	memmove(xi, xi + n, 4 * sizeof(*xi));
+	memmove(xq, xq + n, 7 * sizeof(*xq));
+}
+
+/* Between the stream's worker (UDP in, converted) and its pusher: the DTCM ring holds 1.8 ms at
+ * 8 MS/s, so the pusher stays in the kernel's push, which waits for room itself, and nothing else. */
+#define TXS_RING_BYTES (4U << 20)	/* a whole number of slots: the pusher's reads stay whole slots */
+static struct {
+	uint8_t *buf;
+	uint32_t w, r;			/* bytes written and pushed, both wrapping at 2^32 */
+	int stop, failed;
+	char why[96];
+} txq;
+
+static void *txs_pusher(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&txq.stop, __ATOMIC_ACQUIRE)) {
+		uint32_t w = __atomic_load_n(&txq.w, __ATOMIC_ACQUIRE), r = txq.r, at = r % TXS_RING_BYTES, n = w - r;
+		struct w1700k_sdr_push q = { .chunk = TXS_SLOT, .timeout_ms = 20 };
+
+		n -= n % TXS_SLOT;
+		if (n > TXS_RING_BYTES - at)
+			n = TXS_RING_BYTES - at;
+		if (n > W1700K_SDR_PUSH_MAX)
+			n = W1700K_SDR_PUSH_MAX;
+		if (!n) {
+			nap(0.0002);
+			continue;
+		}
+		q.data = (uintptr_t)(txq.buf + at);
+		q.bytes = n;
+		if (ioctl(dev_fd, W1700K_SDR_PUSH, &q) < 0) {
+			snprintf(txq.why, sizeof(txq.why), "the push failed: %s", strerror(errno));
+			__atomic_store_n(&txq.failed, 1, __ATOMIC_RELEASE);
+			break;
+		}
+		__atomic_store_n(&txq.r, r + q.accepted, __ATOMIC_RELEASE);
+	}
+	return NULL;
+}
+
+/* The sender's pace: a datagram back to it, every 50 ms. */
+struct txs_report {
+	char magic[4];			/* "W1TX" */
+	uint32_t version;		/* 1 */
+	uint64_t rx, pushed;		/* bytes taken in, bytes into the radio */
+	uint32_t queued;		/* bytes waiting in the unit's socket and its staging */
+	uint32_t under;			/* samples the radio played as the null for want of data */
+	uint32_t drops;			/* datagrams the socket lost */
+	uint32_t rate;			/* samples a second */
+};
+
+/*
+ * {"op":"txstream","on":true,"rate","port","format","skew_ns","timeout_s"}: I/Q from the network,
+ * at up to ~8 MS/s, on band 0 (2.4 GHz), while keyed (op tx, mode tone) and checked. UDP
+ * datagrams to `port` (5555) carry I/Q pairs, `format` "cs8" (signed bytes, I first) or "cs16"
+ * (little-endian 16-bit, scaled to 8). The unit delays Q against I by -skew_ns (56: the DSP writes
+ * the Q word that much after the I word) with a fractional-delay filter, pushes the bytes through
+ * the WM command ring into DSP core 0's DTCM (txs.h) and the core plays them into the chain's TX
+ * LO-leakage words at `rate` (640 MHz / a whole number of cycles). Runs on the radio's worker, as
+ * a wide HELL does, until the transmitter unkeys, {"op":"tx","on":false} included, or no data comes
+ * for timeout_s (3); any end unkeys. Every 50 ms the sender gets a struct txs_report back.
+ */
+static int tx_stream(const char *json, char *err, size_t len)
+{
+	static uint8_t buf[65536], conv[65536];
+	pthread_t pusher;
+	int have_pusher = 0;
+	double rate = 8e6, skew_ns = 56, timeout_s = 3, v, t_last, t_report = 0, t_poll = 0, t_start;
+	unsigned port = 5555, period, i, k;
+	int cs16 = 0, fd = -1, ok = 0, band, chain, verified;
+	char fmt[8] = "", why[96] = "";
+	float d;
+	int16_t h[8];
+	static int16_t xi[4 + 32768], xq[7 + 32768];	/* a datagram's samples after the last ones' history */
+	struct sockaddr_in from = { 0 }, me = { 0 };
+	socklen_t fl;
+
+	if (wh_json_number(json, "rate", &v) == 1)
+		rate = v;
+	if (wh_json_number(json, "port", &v) == 1 && v >= 1024 && v <= 65535)
+		port = (unsigned)v;
+	if (wh_json_number(json, "skew_ns", &v) == 1 && v >= 0 && v <= 500)
+		skew_ns = v;
+	if (wh_json_number(json, "timeout_s", &v) == 1 && v >= 0.5 && v <= 60)
+		timeout_s = v;
+	if (wh_json(json, "format", fmt, sizeof(fmt)) == 's')
+		cs16 = !strcmp(fmt, "cs16");
+	if (!(rate >= 10e3 && rate <= 8e6)) {
+		snprintf(err, len, "rate 10 kS/s..8 MS/s (two DAC writes a sample, 56 ns each: 8 MS/s measured)");
+		return -1;
+	}
+	period = (unsigned)lrint(DSP_HZ / rate);
+	rate = DSP_HZ / period;
+	pthread_mutex_lock(&tx.lock);
+	band = tx.band;
+	chain = tx.chain;
+	verified = tx.keyed && !tx.unkey_posted && !tx.checking && !tx.hopping && !tx.looping && !tx.streaming;
+	pthread_mutex_unlock(&tx.lock);
+	if (!verified) {
+		snprintf(err, len, "key the transmitter first (op tx, mode tone), and wait for its check");
+		return -1;
+	}
+	if (band != 0) {
+		snprintf(err, len, "the stream is band 0's (2.4 GHz) only: DSP core 0 reaches that band's PHY, and "
+			 "cores 1 and 2 none we know of");
+		return -1;
+	}
+	{
+		char ranges[400];
+		double lo = (double)R.b[band].lo_hz;
+
+		if (webtx_allowed(WEBTX_RULES, lo - rate / 2, lo + rate / 2, ranges, sizeof(ranges))) {
+			snprintf(err, len, "%.6f-%.6f MHz (the LO +- half the rate) is outside the ranges " WEBTX_RULES
+				 " allows: %s", (lo - rate / 2) / 1e6, (lo + rate / 2) / 1e6, ranges[0] ? ranges : "none");
+			return -1;
+		}
+	}
+	{
+		uint32_t on = 1, ops[4][4] = {
+			{ WR_C_R32, DSP_ENABLE, 0, 0 }, { WR_C_R32, DSP_RESET, 0, 0 },
+			{ WR_C_R32, DSP0, 0, 0 }, { WR_C_R32, DSP0 + DSP_STATE, 0, 0 },
+		}, res[4];
+
+		if (tx_io(NULL, 0, OCC_ONOFF, 1, &on) || on) {
+			snprintf(err, len, "the occupancy is on: the stream needs DSP core 0 (Occupancy off first)");
+			return -1;
+		}
+		if (tx_program((const uint32_t (*)[4])ops, 4, res, err, len))
+			return -1;
+		if (!(res[0] & 1) || (res[1] & 1) || res[2] != DSP_MAGIC || res[3] != 1) {
+			snprintf(err, len, "DSP core 0 does not run our program (enable %#x, reset %#x, %#x, state %u)",
+				 res[0], res[1], res[2], res[3]);
+			return -1;
+		}
+	}
+	fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd >= 0) {
+		int one = 1, sz = 16 << 20;
+
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &sz, sizeof(sz)))
+			setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+		setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &one, sizeof(one));
+		me.sin_family = AF_INET;
+		me.sin_port = htons((uint16_t)port);
+		me.sin_addr.s_addr = htonl(INADDR_ANY);
+	}
+	if (fd < 0 || bind(fd, (struct sockaddr *)&me, sizeof(me))) {
+		snprintf(err, len, "UDP port %u: %s", port, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	/* Q advanced by the skew: I delayed 4 samples, Q 4 - d through a windowed sinc */
+	memset(xi, 0, sizeof(xi));
+	memset(xq, 0, sizeof(xq));
+	d = (float)(skew_ns * 1e-9 * rate);
+	{
+		double hf[8], sum = 0;
+
+		for (k = 0; k < 8; k++) {
+			double x = k - (4.0 - d), w = 0.5 - 0.5 * cos(2 * WEBDSP_PI * (k + 1) / 9.0);
+
+			hf[k] = (fabs(x) < 1e-9 ? 1.0 : sin(WEBDSP_PI * x) / (WEBDSP_PI * x)) * w;
+			sum += hf[k];
+		}
+		for (k = 0; k < 8; k++)
+			h[k] = (int16_t)lrint(hf[k] / sum * 16384);	/* Q14 */
+	}
+	/* the feeder and the WM's player off */
+	pthread_mutex_lock(&tx.lock);
+	tx.looping = 1;
+	tx.streaming = 1;
+	tx.st_rate = rate;
+	tx.st_port = port;
+	tx.st_rx = tx.st_pushed = tx.st_drops = 0;
+	tx.st_under = tx.st_played = 0;
+	tx.st_from[0] = 0;
+	pthread_mutex_unlock(&tx.lock);
+	for (i = 0; i < 100; i++) {
+		int playing;
+
+		pthread_mutex_lock(&tx.lock);
+		playing = tx.playing;
+		pthread_mutex_unlock(&tx.lock);
+		if (!playing)
+			break;
+		nap(0.005);
+	}
+	{
+		uint32_t w[][2] = {
+			{ TXP_CTL, 0 }, { TXS_CTL, 0 }, { TXS_DST, DSP0 + DSP_TXS_RING }, { TXS_SLOTS, TXS_NSLOTS1 },
+			{ TXS_DST2, DSP0_ITCM + DSP_TXS_RING2 }, { TXS_SLOTS2, TXS_NSLOTS2 },
+			{ TXS_SLOT_BYTES, TXS_SLOT }, { TXS_PLAYED_AT, DSP0 + DSP_TXS_PLAYED },
+			{ TXS_FILLED_AT, DSP0 + DSP_TXS_FILLED }, { TXS_CTL, TXS_RUN },
+		}, st = 0, done = 0, zero;
+
+		if (tx_io((const uint32_t (*)[2])w, sizeof(w) / sizeof(w[0]), 0, 0, NULL))
+			goto fail;
+		for (i = 0; i < 50 && st != 1; i++) {
+			nap(0.002);
+			if (tx_io(NULL, 0, TXS_STATE, 1, &st))
+				goto fail;
+		}
+		if (st != 1) {
+			snprintf(why, sizeof(why), "the WM's transmit stream did not start (state %u)", st);
+			goto fail;
+		}
+		pthread_mutex_lock(&tx.lock);
+		zero = (uint32_t)(uint8_t)(int8_t)tx.m.zero_i | (uint32_t)(uint8_t)(int8_t)tx.m.zero_q << 8;
+		pthread_mutex_unlock(&tx.lock);
+		{
+			uint32_t r[1][4] = { { WR_C_R32, DSP0 + DSP_DONE, 0, 0 } };
+
+			if (tx_program((const uint32_t (*)[4])r, 1, &done, why, sizeof(why)))
+				goto fail;
+		}
+		{
+			uint32_t tab[TXS_NSLOTS][4];
+
+			for (k = 0; k < TXS_NSLOTS; k++) {
+				tab[k][0] = WR_C_W32;
+				tab[k][1] = DSP0 + DSP_TXS_ADDR + 4 * k;
+				tab[k][2] = k < TXS_NSLOTS1 ? DSP_OWN_DTCM + DSP_TXS_RING + k * TXS_SLOT
+							    : DSP_TXS_RING2 + (k - TXS_NSLOTS1) * TXS_SLOT;
+				tab[k][3] = 0;
+			}
+			if (tx_program((const uint32_t (*)[4])tab, TXS_NSLOTS, NULL, why, sizeof(why)))
+				goto fail;
+		}
+		{
+			uint32_t ops[][4] = {
+				{ WR_C_W32, DSP0 + DSP_TXS_SLOTS, TXS_NSLOTS, 0 },
+				{ WR_C_W32, DSP0 + DSP_TXS_SLOT_BYTES, TXS_SLOT, 0 },
+				{ WR_C_W32, DSP0 + DSP_TXS_ZERO, zero, 0 },
+				{ WR_C_W32, DSP0 + DSP_TXS_STOP, 0, 0 },
+				{ WR_C_W32, DSP0 + DSP_B_ADDR, webtx_rfintf(band, chain, 0x660), 0 },
+				{ WR_C_W32, DSP0 + DSP_B_ADDR2, webtx_rfintf(band, chain, 0x680), 0 },
+				{ WR_C_W32, DSP0 + DSP_B_MODE, DSP_B_STREAM, 0 },
+				{ WR_C_W32, DSP0 + DSP_B_VALUE2, period, 0 },
+				{ WR_C_W32, DSP0 + DSP_B_COUNT, 0, 0 },
+				{ WR_C_W32, DSP0 + DSP_FLAGS, 2, 0 },
+				{ WR_C_W32, DSP0 + DSP_REQ, done + 1, 0 },
+			};
+
+			if (tx_program((const uint32_t (*)[4])ops, sizeof(ops) / sizeof(ops[0]), NULL, why, sizeof(why)))
+				goto fail;
+		}
+	}
+	if (!txq.buf)
+		txq.buf = malloc(TXS_RING_BYTES);
+	txq.w = txq.r = 0;
+	txq.stop = txq.failed = 0;
+	txq.why[0] = 0;
+	if (!txq.buf || pthread_create(&pusher, NULL, txs_pusher, NULL)) {
+		snprintf(why, sizeof(why), "no pusher thread");
+		goto fail;
+	}
+	have_pusher = 1;
+	{
+		struct sched_param sp = { .sched_priority = 10 };
+		cpu_set_t cs;
+
+		pthread_setschedparam(pusher, SCHED_FIFO, &sp);	/* off the CFS queue: ready at once */
+		CPU_ZERO(&cs);
+		CPU_SET(1, &cs);
+		pthread_setaffinity_np(pusher, sizeof(cs), &cs);
+	}
+	ok = 1;
+	say("tx: streaming I/Q from UDP port %u at %.0f S/s (%s, Q %.0f ns ahead)", port, rate, cs16 ? "cs16" : "cs8", skew_ns);
+	t_start = t_last = now();
+	for (;;) {
+		struct pollfd p = { fd, POLLIN, 0 };
+		double t;
+		int stop;
+
+		pthread_mutex_lock(&tx.lock);
+		stop = !tx.keyed || tx.unkey_posted ? 1 : now() - tx.keyed_at > tx.timeout_s ? 2 : 0;
+		pthread_mutex_unlock(&tx.lock);
+		if (stop) {
+			snprintf(why, sizeof(why), stop == 1 ? "the transmitter unkeyed" : "the transmission reached its time limit");
+			break;
+		}
+		if (__atomic_load_n(&txq.failed, __ATOMIC_ACQUIRE)) {
+			snprintf(why, sizeof(why), "%s", txq.why);
+			break;
+		}
+		poll(&p, 1, 2);
+		/* take in what came, up to the ring's room */
+		for (int budget = 0; budget < 64 &&
+		     TXS_RING_BYTES - (txq.w - __atomic_load_n(&txq.r, __ATOMIC_ACQUIRE)) >= sizeof(buf); budget++) {
+			char ctl[CMSG_SPACE(sizeof(uint32_t))];
+			struct iovec io = { buf, sizeof(buf) };
+			struct msghdr m;
+			struct cmsghdr *c;
+			ssize_t n;
+			size_t pairs;
+
+			memset(&m, 0, sizeof(m));
+			m.msg_name = &from;
+			m.msg_namelen = sizeof(from);
+			m.msg_iov = &io;
+			m.msg_iovlen = 1;
+			m.msg_control = ctl;
+			m.msg_controllen = sizeof(ctl);
+			n = recvmsg(fd, &m, 0);
+			if (n <= 0)
+				break;
+			for (c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+				if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_RXQ_OVFL) {
+					uint32_t drops;
+
+					memcpy(&drops, CMSG_DATA(c), sizeof(drops));
+					tx.st_drops = drops;
+				}
+			pairs = (size_t)n / (cs16 ? 4 : 2);
+			txs_convert(buf, pairs, cs16, skew_ns > 0, h, xi, xq, conv);
+			{
+				uint32_t at = txq.w % TXS_RING_BYTES, nb = (uint32_t)(2 * pairs),
+					 first = nb < TXS_RING_BYTES - at ? nb : TXS_RING_BYTES - at;
+
+				memcpy(txq.buf + at, conv, first);
+				memcpy(txq.buf, conv + first, nb - first);
+				__atomic_store_n(&txq.w, txq.w + nb, __ATOMIC_RELEASE);
+			}
+			t_last = now();
+			pthread_mutex_lock(&tx.lock);
+			tx.st_rx += (uint64_t)n;
+			if (!tx.st_from[0])
+				snprintf(tx.st_from, sizeof(tx.st_from), "%s:%u", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+			pthread_mutex_unlock(&tx.lock);
+		}
+		pthread_mutex_lock(&tx.lock);
+		tx.st_pushed = (uint64_t)tx.st_pushed + (uint32_t)(__atomic_load_n(&txq.r, __ATOMIC_ACQUIRE) - (uint32_t)tx.st_pushed);
+		pthread_mutex_unlock(&tx.lock);
+		t = now();
+		if (t - t_last > (tx.st_rx ? timeout_s : timeout_s + 10)) {
+			snprintf(why, sizeof(why), "no I/Q for %.0f s", t - t_last);
+			break;
+		}
+		if (t - t_poll > 1.0) {	/* the player's account (every WM request delays its stream: rarely) */
+			uint32_t r[2][4] = { { WR_C_R32, DSP0 + DSP_TXS_UNDER, 0, 0 }, { WR_C_R32, DSP0 + DSP_TXS_PLAYED, 0, 0 } },
+				 res[2];
+
+			t_poll = t;
+			if (!tx_program((const uint32_t (*)[4])r, 2, res, err, len) && t - t_last < 0.5) {
+				/* while data comes: the wait after the sender stops is no underrun */
+				pthread_mutex_lock(&tx.lock);
+				tx.st_under = res[0];
+				tx.st_played = res[1];
+				pthread_mutex_unlock(&tx.lock);
+			}
+		}
+		if (from.sin_port && t - t_report > 0.05) {
+			struct txs_report rep = { { 'W', '1', 'T', 'X' }, 1, 0, 0, 0, 0, 0, 0 };
+			uint32_t mi[SK_MEMINFO_VARS] = { 0 };
+			socklen_t ml = sizeof(mi);
+
+			t_report = t;
+			getsockopt(fd, SOL_SOCKET, SO_MEMINFO, mi, &ml);
+			pthread_mutex_lock(&tx.lock);
+			rep.rx = tx.st_rx;
+			rep.pushed = tx.st_pushed;
+			rep.under = tx.st_under;
+			rep.drops = (uint32_t)tx.st_drops;
+			pthread_mutex_unlock(&tx.lock);
+			rep.queued = mi[SK_MEMINFO_RMEM_ALLOC] + (txq.w - txq.r);
+			rep.rate = (uint32_t)lrint(rate);
+			fl = sizeof(from);
+			sendto(fd, &rep, sizeof(rep), MSG_DONTWAIT, (struct sockaddr *)&from, fl);
+		}
+		(void)t_start;
+	}
+	goto end;
+fail:
+	if (!why[0])
+		snprintf(why, sizeof(why), "%.90s", R.err[0] ? R.err : "the radio did not answer");
+end:
+	if (have_pusher) {
+		__atomic_store_n(&txq.stop, 1, __ATOMIC_RELEASE);
+		pthread_join(pusher, NULL);
+	}
+	tx_stream_halt();
+	close(fd);
+	pthread_mutex_lock(&tx.lock);
+	tx.streaming = 0;
+	pthread_mutex_unlock(&tx.lock);
+	if (!ok) {
+		snprintf(err, len, "%s", why);
+		tx_unkey(why);
+		return -1;
+	}
+	say("tx: the stream ended: %s", why);
+	tx_unkey(why);
+	return 0;
+}
+
 /*
  * {"op":"txloop","rate","subshift","words","samples","f1","a1",.."f4","a4"}: a test of the chain
  * itself, while keyed (and checked) by "tx": the feeder stops, the ring gets the sum of up to four
@@ -2849,6 +3328,12 @@ static void tx_json(struct wr_text *t)
 	       tx.m.dither ? "true" : "false", tx.m.a_ratio ? (tx.m.a_ratio - 1) * 1e6 : 0.0, tx.m.iq_gain_db, tx.m.iq_phase_deg,
 	       tx.restore_due ? "true" : "false");
 	wr_put_string(t, tx.why);
+	wr_put(t, ",\"stream\":{\"on\":%s,\"rate\":%.0f,\"port\":%u,\"rx\":%llu,\"pushed\":%llu,\"drops\":%llu,"
+	       "\"under\":%u,\"played\":%u,\"from\":", tx.streaming ? "true" : "false", tx.st_rate, tx.st_port,
+	       (unsigned long long)tx.st_rx, (unsigned long long)tx.st_pushed, (unsigned long long)tx.st_drops, tx.st_under,
+	       tx.st_played);
+	wr_put_string(t, tx.st_from);
+	wr_put(t, "}");
 	wr_put(t, ",\"hell\":{\"rate\":%u,\"width\":%.0f,\"row_ms\":%.0f,\"chars\":%u,\"rows\":%u,\"sent\":%u,"
 	       "\"left_s\":%.1f,\"col_hz\":%.1f,\"hopping\":%s,\"hops_s\":%.0f,\"lo\":%.0f,\"hi\":%.0f,\"hold\":%d,\"hold_status\":%u}}", tx.m.hell_rate, tx.m.hell_width, tx.m.hell_row_ms, tx.m.hell_chars,
 	       tx.m.hell_rows_total, tx.m.hell_rows_sent,
@@ -2878,6 +3363,13 @@ static void worker_command(const char *json, struct wr_text *t)
 		tx_unkey("the radio was retuned or reloaded");
 	if (!strcmp(op, "tx")) {
 		if (tx_command(json, err, sizeof(err)))
+			reply_error(t, json, err);
+		else
+			reply_ok(t, json, NULL);
+		return;
+	}
+	if (!strcmp(op, "txstream")) {
+		if (tx_stream(json, err, sizeof(err)))
 			reply_error(t, json, err);
 		else
 			reply_ok(t, json, NULL);
@@ -3220,7 +3712,7 @@ static void *stats_thread(void *arg)
 	(void)arg;
 	pin_to(-1);
 	for (;;) {
-		char json[1024], line[256];
+		char json[4096], line[256];	/* the transmitter alone is ~1 KiB */
 		struct wr_text t = { json, sizeof(json), 0 };
 		FILE *f = fopen("/proc/stat", "r");
 		uint64_t completed = 0;

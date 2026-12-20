@@ -61,9 +61,11 @@ build ships it open everywhere, for the experiments. The output power in dBm
 is not measured yet. Only into a dummy load, or an antenna your licence covers.
 HELL writes text on the waterfall: up to 86 kHz wide from the I/Q, or across
 up to 32 MHz of the receiver's band with the other 5/6 GHz chip's synthesizer
-hopping from pixel to pixel (~1300 hops a second). Measured, not yet used: the
-chain's DAC takes I/Q at up to 8 MS/s when a DSP core writes it, against the
-96 kS/s the page feeds today.
+hopping from pixel to pixel (~1300 hops a second). On 2.4 GHz it also plays
+I/Q from the network at up to 8 MS/s: UDP datagrams to the unit, pushed through
+the WM's idle command ring straight into a DSP core's memory, which writes them
+into the chain's DAC (`tools/txstream/send.py` sends a file, paced; 16 MB/s for
+a minute with no sample short while the receiver runs).
 See [docs/transmit.md](docs/transmit.md).
 
 ## Links slower than 10 GbE

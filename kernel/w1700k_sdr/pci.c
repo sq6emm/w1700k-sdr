@@ -54,6 +54,7 @@ struct sdr_device {
 	struct pci_dev *pdev;
 	void __iomem *regs;
 	struct mutex io_lock;
+	struct mutex push_lock;	/* the loader, for PUSH, which does not take io_lock */
 	struct kref refs;
 	struct miscdevice misc;
 	struct sdr_mmio io;
@@ -448,8 +449,10 @@ static unsigned int sdr_session_free_locked(struct sdr_device *sdr)
 {
 	unsigned int i, released = 0;
 
+	mutex_lock(&sdr->push_lock);
 	sdr_fwdl_free(sdr->loader);
 	sdr->loader = NULL;
+	mutex_unlock(&sdr->push_lock);
 	for (i = 0; i < SDR_RINGS; i++) {
 		if (!sdr->ring[i])
 			continue;
@@ -856,6 +859,55 @@ static long sdr_do_led(void __user *user)
 	return sdr_led_set(&sdr_led, &req);
 }
 
+static long sdr_do_push(struct sdr_device *sdr, void __user *user)
+{
+	struct w1700k_sdr_push req;
+	void *data;
+	int ret;
+
+	if (copy_from_user(&req, user, sizeof(req)))
+		return -EFAULT;
+	if (!req.data || !req.bytes || req.bytes > W1700K_SDR_PUSH_MAX || req.timeout_ms > 10000)
+		return -EINVAL;
+	data = kvmalloc(req.bytes, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	if (copy_from_user(data, u64_to_user_ptr(req.data), req.bytes)) {
+		kvfree(data);
+		return -EFAULT;
+	}
+	req.accepted = req.queued = 0;
+	/* Not under io_lock: a stream holds it for its life, and leaves the WM ring alone. */
+	{
+		u64 deadline = ktime_get_ns() + (u64)req.timeout_ms * NSEC_PER_MSEC;
+		u32 got = 0;
+
+		for (;;) {
+			mutex_lock(&sdr->push_lock);
+			ret = sdr->loader ? sdr_fwdl_push(sdr->loader, (u8 *)data + req.accepted,
+							  req.bytes - req.accepted, req.chunk, &got,
+							  &req.queued) : -ENXIO;
+			mutex_unlock(&sdr->push_lock);
+			req.accepted += got;
+			if (ret || req.accepted == req.bytes || ktime_get_ns() >= deadline)
+				break;
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				break;
+			}
+			/* Room comes every 256 us at 8 MS/s (a 4 KiB slot); a sleep here takes far
+			 * longer than asked on this kernel [measured: 6 MB/s with usleep_range(20, 60)]. */
+			if (!got) {
+				cond_resched();
+				udelay(5);
+			}
+		}
+	}
+	kvfree(data);
+	req.result = ret;
+	return copy_to_user(user, &req, sizeof(req)) ? -EFAULT : ret;
+}
+
 static bool sdr_privileged_ioctl(unsigned int cmd)
 {
 	switch (cmd) {
@@ -866,6 +918,7 @@ static bool sdr_privileged_ioctl(unsigned int cmd)
 	case W1700K_SDR_STREAM_RX:
 	case W1700K_SDR_CTL:
 	case W1700K_SDR_LED:
+	case W1700K_SDR_PUSH:
 		return true;
 	}
 	return false;
@@ -897,6 +950,8 @@ static long sdr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return sdr_do_ctl(sdr, user);
 	case W1700K_SDR_LED:
 		return sdr_do_led(user);
+	case W1700K_SDR_PUSH:
+		return sdr_do_push(sdr, user);
 	}
 	return -ENOTTY;
 }
@@ -977,6 +1032,7 @@ static int sdr_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	kref_init(&sdr->refs);
 	mutex_init(&sdr->io_lock);
+	mutex_init(&sdr->push_lock);
 	mutex_init(&sdr->map_lock);
 	spin_lock_init(&sdr->ctl_lock);
 	mutex_init(&sdr->ctl_serial);
@@ -992,7 +1048,8 @@ static int sdr_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		.abi_version = W1700K_SDR_ABI_VERSION,
 		.capabilities = W1700K_SDR_CAP_HOST_OWN | W1700K_SDR_CAP_DOWNLOAD |
 				W1700K_SDR_CAP_RESET | W1700K_SDR_CAP_MEM |
-				W1700K_SDR_CAP_STREAM_RX | W1700K_SDR_CAP_CTL | W1700K_SDR_CAP_LED,
+				W1700K_SDR_CAP_STREAM_RX | W1700K_SDR_CAP_CTL | W1700K_SDR_CAP_LED |
+				W1700K_SDR_CAP_PUSH,
 		.vendor = pdev->vendor, .device = pdev->device, .revision = pdev->revision,
 		.max_read = SDR_MMIO_MAX_READ, .bar0_size = sdr->io.bar_size,
 	};

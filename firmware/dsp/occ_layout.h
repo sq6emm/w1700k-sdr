@@ -8,6 +8,7 @@
  *   0x0060  the answer: DONE = REQ once the snapshot is taken in, and REPORTS, which has moved
  *           when that snapshot completed a report
  *   0x0100  the program's tables and working memory (its linker script)
+ *   0x5000  the transmit stream's slots while it plays (OCC_TXS_RING, over what follows)
  *   0x8000  the report (struct occ_report)
  *   0xd000  the snapshot: OCC_SAMPLES sample words, put here by MEM_DMA
  *   below 0x10000: the stack
@@ -54,6 +55,31 @@
 					 * (I low byte, Q high, BENCH_VALUE of them, round and round) into
 					 * BENCH_ADDR (I) and BENCH_ADDR2 (Q), one every BENCH_VALUE2 cycles;
 					 * BENCH_MISMATCH counts the samples it was late for */
+#define OCC_BENCH_STREAM 4		/* the stream's player: the slots the WM's transmit stream puts at
+					 * OCC_TXS_RING (firmware/stream/txs.h), in order as TXS_FILLED says
+					 * they land, into BENCH_ADDR (I) and BENCH_ADDR2 (Q), a sample every
+					 * BENCH_VALUE2 cycles; TXS_PLAYED counts the slots played (the WM
+					 * hands each back). With no slot to play it plays TXS_ZERO and counts
+					 * TXS_UNDER. Until TXS_STOP is not 0 */
+/* The transmit stream's words (txs.h writes FILLED, the player PLAYED) and its ring. */
+#define OCC_TXS_FILLED	0x00a0
+#define OCC_TXS_PLAYED	0x00a4
+#define OCC_TXS_STOP	0x00a8
+#define OCC_TXS_UNDER	0x00ac		/* samples played as the null for want of a slot, after the first */
+#define OCC_TXS_SLOTS	0x00b0
+#define OCC_TXS_SLOT_BYTES 0x00b4
+#define OCC_TXS_ZERO	0x00b8		/* the null: I | Q << 8 */
+#define OCC_TXS_ADDR	0x00c0		/* the slots, in ring order: OCC_TXS_SLOTS_MAX words, each the
+					 * core's own address of one, in its DTCM or ITCM */
+#define OCC_TXS_SLOTS_MAX 16
+/* Where the web server puts them (64 KiB, 4 ms at 8 MS/s): 10 slots of 4 KiB in the DTCM between the
+ * program's working memory (to 0x4f48) and its stack (4 KiB below 0x10000), over the report and
+ * the snapshot (occupancy must be off), and 6 in the ITCM past the program's code (to 0x4f20). The
+ * core loads from its ITCM at one load per 11 cycles [measured], MCU_DMA0 writes it. */
+#define OCC_TXS_RING	0x5000		/* DTCM */
+#define OCC_TXS_RING_BYTES 0xa000
+#define OCC_TXS_RING2	0x8000		/* ITCM */
+#define OCC_TXS_RING2_BYTES 0x6000
 
 #define OCC_DATA	0x0100
 #define OCC_REPORT	0x8000

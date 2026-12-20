@@ -109,4 +109,9 @@ int sdr_fwdl_run_image(struct sdr_fwdl *loader, const void *image, size_t bytes,
 int sdr_fwdl_stream_begin(struct sdr_fwdl *loader, struct sdr_dma_ring **rx);
 void sdr_fwdl_stream_end(struct sdr_fwdl *loader);
 
+/* Raw packets of `chunk` bytes on the WM ring, as many as it has room for (*accepted bytes); the
+ * finished ones reaped first. Allowed while no download runs, a stream or not. */
+int sdr_fwdl_push(struct sdr_fwdl *loader, const u8 *data, u32 bytes, u32 chunk,
+		  u32 *accepted, u32 *queued);
+
 #endif

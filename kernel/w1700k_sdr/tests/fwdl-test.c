@@ -17,6 +17,10 @@ static inline int mutex_trylock(struct mutex *m)
 	return 1;
 }
 static inline void mutex_unlock(struct mutex *m) { CHECK(m->held); m->held = false; }
+static inline void mutex_lock(struct mutex *m) { CHECK(!m->held); m->held = true; }	/* one thread: never waits */
+#ifndef min
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#endif
 static bool interrupted;
 #define current NULL
 static inline int signal_pending(void *task) { (void)task; return interrupted; }
@@ -728,6 +732,72 @@ static void drain_and_stream(void)
 	teardown();
 }
 
+/* The transmit stream's push: no more packets on the WM ring than MCU_DMA0 RX ring 1 has free
+ * descriptors (one more stalls that engine, the receiver's TX0 with it), each byte for byte.
+ */
+static u32 rx1_cnt, rx1_cidx, rx1_didx;
+static u32 rx1_read(void *ctx, u32 reg)
+{
+	CHECK(ctx == &test_pdev);
+	switch (reg) {
+	case SDR_MCU_RX1 + 4: return rx1_cnt;
+	case SDR_MCU_RX1 + 8: return rx1_cidx;
+	case SDR_MCU_RX1 + 12: return rx1_didx;
+	}
+	CHECK(!"another register");
+	return 0;
+}
+static const struct sdr_mmio_ops rx1_ops = { .read32 = rx1_read };
+
+static void push_credit(void)
+{
+	static u8 data[20 * 4096];
+	struct sdr_dma_ring *srx = NULL;
+	u32 accepted, queued, i;
+
+	setup(1, 1);
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = (u8)(i * 13 + i / 4096);
+	loader->io = (struct sdr_mmio){ &rx1_ops, &test_pdev, 0 };
+	CHECK(sdr_fwdl_push(loader, data, sizeof(data), 4008, &accepted, &queued) == -EINVAL);	/* not 16s */
+	CHECK(sdr_fwdl_push(loader, data, sizeof(data), 8192, &accepted, &queued) == -EINVAL);	/* > a packet */
+	CHECK(!sdr_fwdl_stream_begin(loader, &srx));
+	/* as txs.h starts it: 16 descriptors, all but one given */
+	rx1_cnt = 16;
+	rx1_cidx = 15;
+	rx1_didx = 0;
+	CHECK(!sdr_fwdl_push(loader, data, sizeof(data), 4096, &accepted, &queued));
+	CHECK(accepted == 15 * 4096 && queued == 15);
+	for (i = 0; i < 15; i++)
+		CHECK(wm->buffers[i].bytes == 4096 && !memcmp(wm->buffers[i].data, data + i * 4096, 4096));
+	CHECK(!sdr_fwdl_push(loader, data + accepted, 4096, 4096, &accepted, &queued));
+	CHECK(!accepted && queued == 15);		/* none taken yet: no room */
+	/* the MCU side took all 15 into RX1, the player has played none */
+	set_index(wm, wm->head);
+	rx1_didx = 15;
+	CHECK(!sdr_fwdl_push(loader, data, 4096, 4096, &accepted, &queued));
+	CHECK(!accepted && !queued);
+	/* five played and handed back */
+	rx1_cidx = (15 + 5) % 16;
+	CHECK(!sdr_fwdl_push(loader, data, sizeof(data), 4096, &accepted, &queued));
+	CHECK(accepted == 5 * 4096 && queued == 5);
+	/* indices that make no sense: nothing */
+	set_index(wm, wm->head);
+	rx1_didx = 4;
+	rx1_cidx = 16;
+	CHECK(!sdr_fwdl_push(loader, data, 4096, 4096, &accepted, &queued) && !accepted);
+	rx1_cnt = 0;
+	rx1_cidx = 0;
+	CHECK(!sdr_fwdl_push(loader, data, 4096, 4096, &accepted, &queued) && !accepted);
+	sdr_fwdl_stream_end(loader);
+	/* a download holds the loader: no push */
+	CHECK(mutex_trylock(&loader->lock));
+	CHECK(sdr_fwdl_push(loader, data, 4096, 4096, &accepted, &queued) == -EBUSY);
+	mutex_unlock(&loader->lock);
+	loader->io = state_io;
+	teardown();
+}
+
 int main(void)
 {
 	success();
@@ -738,6 +808,7 @@ int main(void)
 	bring_up_session();
 	state_wait();
 	drain_and_stream();
+	push_credit();
 	printf("fwdl: %lu checks\n", checks);
 	return 0;
 }

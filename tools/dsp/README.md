@@ -60,7 +60,7 @@ at a time; polling and shutdown have bounded timeouts.
 | `0x8620d000..0x8620efff` | DSP0 destination |
 
 The three ULM1 rows lie in the top of ULM1 that our own WM leaves unused
-(`MT7996_WM_ULM1_TOP_FREE_BASE` in `include/hw/mt7996/mcu_map.h`, `0x00933000..0x00937fff`),
+(`MT7996_WM_ULM1_TOP_FREE_BASE` in `include/hw/mt7996/mcu_map.h`, `0x00934000..0x00937fff`),
 above the stream producer. The patch SRAM at `0x00910000` is not the place: the WM's packers
 keep packed-chunk buffers there and rewrite them for as long as a packed stream runs.
 

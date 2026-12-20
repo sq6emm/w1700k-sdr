@@ -22,6 +22,7 @@
 #define W1700K_SDR_CAP_STREAM_RX (1U << 6)
 #define W1700K_SDR_CAP_CTL (1U << 7)
 #define W1700K_SDR_CAP_LED (1U << 8)
+#define W1700K_SDR_CAP_PUSH (1U << 9)
 
 /* Static identity, served without touching the device. */
 struct w1700k_sdr_info {
@@ -276,4 +277,26 @@ struct w1700k_sdr_led {
 	__u8 red, green, blue, white;
 };
 #define W1700K_SDR_LED _IOW('Q', 0x21, struct w1700k_sdr_led)
+
+/*
+ * PUSH (W1700K_SDR_CAP_PUSH): raw bytes towards our WM on the WM command ring (host WFDMA0 TX 17),
+ * which after the download carries nothing else; they land in MCU_DMA0 RX ring 1, wherever our
+ * WM's descriptors there point. Split into packets of `chunk` bytes (16..4096, a multiple of 16),
+ * queued only as MCU_DMA0 RX ring 1 has free descriptors for them (a packet there with none
+ * stalls that engine and the receiver's stream with it): `accepted` says how many bytes went (0:
+ * no room; the WM not handing its descriptors back is the flow control). Works while a stream
+ * runs; -EBUSY while a download does. `queued`: packets on the ring after the call. With
+ * timeout_ms, the call waits for room until all is queued or that long has passed.
+ */
+#define W1700K_SDR_PUSH_MAX (256U * 1024U)
+struct w1700k_sdr_push {
+	__aligned_u64 data;	/* in: user pointer */
+	__u32 bytes;		/* in: 1..W1700K_SDR_PUSH_MAX */
+	__u32 chunk;		/* in */
+	__u32 accepted;		/* out */
+	__u32 queued;		/* out */
+	__s32 result;		/* out */
+	__u32 timeout_ms;	/* in: 0 (take what fits now) .. 10000 */
+};
+#define W1700K_SDR_PUSH _IOWR('Q', 0x22, struct w1700k_sdr_push)
 #endif

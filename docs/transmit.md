@@ -166,13 +166,71 @@ sweeps), not the chain's. Measured on band 0, chain 1, into a load:
   one at 300 kHz; at 10 MS/s every sample is late (two writes are 112 ns). The 56 ns between the
   I and the Q write puts a mirror image up that grows with frequency (3 dB under the tone at
   3.6 MHz); a Q computed 56 ns ahead brings it to -36 dBc.
-- **What is missing** for a stream of ~8 MS/s from the network: a bulk path from the host into
-  the chip (~16 MB/s: a WFDMA ring towards the chip, or the download engine, into SYSRAM, then
-  MEM_DMA into the DSP's DTCM, which already runs at 0.9 GB/s). The DTCM holds 0.5 ms at 8 MS/s.
+- **The path from the network now exists**: the next section.
 
 No block of the MT7996 plays arbitrary I/Q at the PHY rate as far as we found: its test-signal
 generator, ICAP (capture only) and the vendor driver's test modes (frames, continuous TX, a
 carrier, a tone) are all there is.
+
+## I/Q from the network, up to 8 MS/s [measured, 2026-12-20]
+
+`{"op":"txstream"}` plays I/Q that arrives over UDP, at up to 8 MS/s, on 2.4 GHz:
+
+```
+sender (send.py, paced) --UDP--> w1700k-web: recv, cs16 -> cs8, Q 56 ns ahead (8-tap FIR)
+  --4 MiB ring--> pusher thread (SCHED_FIFO) --ioctl W1700K_SDR_PUSH, 4 KiB packets-->
+  w1700k_sdr: host WFDMA0 TX 17 (the WM command ring, idle after the download)
+  --PCIe--> MCU_DMA0 RX ring 1, its descriptors ours (firmware/stream/txs.h)
+  --> 16 slots of 4 KiB: 10 in DSP core 0's DTCM, 6 in its ITCM (4 ms at 8 MS/s)
+  --> DSP core 0 (occ.c OCC_BENCH_STREAM): a sample every 640 MHz / rate, I word then Q word
+  --> band 0's TX LO-leakage words --> the I/Q DAC
+```
+
+- **No copy on the chip.** RX ring 1 of MCU_DMA0, which carries the WM's commands during the
+  download and nothing after it, lands each 4 KiB packet straight into a slot of DSP core 0's
+  memory. The WM only counts the slots that land and hands a slot back to the DMA once the DSP
+  says it has played it: the DSP's pace is the flow control all the way back to the sender.
+- **The host sends only what fits.** A packet sent while RX ring 1 has no free descriptor stalls
+  the whole of MCU_DMA0, the receiver's stream (TX ring 0) with it, until the stream ends with
+  "TX0 did not drain" [measured]. So the driver reads RX ring 1's indices (through the BAR's fixed
+  MCU_DMA0 window) and queues a packet only while fewer are in flight than it has descriptors free.
+  Pausing the RX DMA to move the ring (GLO_CFG RX_DMA_EN) stalls TX ring 0 too, for good
+  [measured]: the ring is moved with nothing left to the DMA, then its pointer reset.
+- **The buffer is the chip's.** The host's packets now and then take ~2.4 ms longer to land (some
+  3.5 times a second while the receiver streams, at 40 or 80 Msps alike; never with it stopped)
+  [measured: 7 slots, 1.5 ms, starved 0.3 % of the time; the WM steps the stream at least every
+  2 µs throughout]. 16 slots (4 ms) starve none: 961 MB in 60 s at 8 MS/s with no sample short and
+  no datagram lost, the receiver running at 40 Msps throughout. DSP core 0's code ends at 0x4f20
+  of its ITCM and its working memory at 0x4f48 of its DTCM, so 0x5000-0xefff of the DTCM (over the
+  occupancy's report and snapshot: occupancy off) and 0x8000-0xdfff of the ITCM hold the slots. It
+  loads from its ITCM at 11 cycles a load [measured], MCU_DMA0 writes there.
+- **The host's CPU.** One A53 (of four) receives the datagrams and converts them, in integer
+  blocks the compiler vectorizes (a float sample-at-a-time loop managed 9-11 MB/s); a second
+  waits in the driver's push at real-time priority, so the slots are refilled within
+  microseconds. The push busy-waits (`udelay`): `usleep_range` sleeps far longer than asked on
+  this kernel and held a push to 6 MB/s.
+- **Quality.** A 2.4 MHz tone at 8 MS/s (cs8 file, Q not pre-compensated) at -30.4 dBFS on the
+  receiver: the mirror at -63.5 (33 dBc; -38.6 without the skew compensation), the images at
+  -fs -54.7 and +fs -62.0, the floor -103 [measured, 5 of 6 runs; one gave a -50 mirror]. A 1 MS/s
+  cs16 tone at +100 kHz: the mirror 37 dBc down. None of the DSP's samples late.
+- **Band 0 only.** DSP cores 1 and 2 answer, but read 0 at every band's PHY: how (or whether) they
+  reach the MT7977s is not known yet.
+
+Use: key 2.4 GHz in `tone` and wait for its check (the page does both: I/Q, **from the network**),
+then `{"op":"txstream","rate":8e6,"port":5555,"format":"cs8","skew_ns":56}`. It runs on the
+radio's worker until the transmitter unkeys (Stop), its time limit, or 3 s (`timeout_s`) without
+data; any end unkeys. `rate` is 640 MHz over a whole number (10 kS/s..8 MS/s). The I/Q is
+centred on the receiver's centre (the chain shares its synthesizer): put the signal off DC.
+
+```
+tools/txstream/send.py 192.168.12.83 tone.iq --rate 8e6 --loop
+```
+
+sends a file paced: `--target` seconds (0.15) at once, so the radio does not start on an empty
+buffer, then at the rate, trimmed by up to 0.5 % to keep the unit's buffer at that target (the
+radio's clock is not the sender's). The unit answers every 50 ms with a datagram: `W1TX`, `u32`
+1, `u64` bytes taken in, `u64` bytes into the radio, `u32` bytes waiting on the unit, `u32`
+samples the radio was starved, `u32` datagrams the socket lost, `u32` the rate.
 
 ## On the page
 
@@ -184,7 +242,8 @@ remainder; 0 puts it on the centre; the images of a 5 kHz offset are about 38 dB
 **Transmit** keys and starts the microphone (the browser asks for it; the page is https). In CW,
 **Transmit** keys the chain and the key button (or the ` key held) keys the carrier, with a local
 sidetone; the keyer sends text at a speed, once or as a beacon. In I/Q, a WAV file (stereo, 16-bit,
-48 kHz, I left, Q right) is played, looped if asked. A red line on the spectrum marks the TX
+48 kHz, I left, Q right) is played, looped if asked; or, with **from the network**, what arrives
+over UDP at up to 8 MS/s (2.4 GHz only, above). A red line on the spectrum marks the TX
 frequency, a shaded band the signal. **Advanced: I/Q balance** sets the gain (±3 dB) and phase
 (±20°) of Q against I, live while the slider moves, to lower the image against another receiver.
 
@@ -199,6 +258,7 @@ frequency, a shaded band the signal. **Advanced: I/Q balance** sets the gain (±
 | `txset` `{hell_text, hell_width, hell_row_ms, hell_chars, hell_rate, hell_repeat, hell_flip}` | HELL's text and layout |
 | `txhop` `{...}` | wide HELL (above) |
 | `txloop` `{rate, subshift, words, samples, f1, a1 .. f4, a4}` | a test signal from the player alone: up to four complex tones (whole cycles in `samples`), at `rate` up to 1 MS/s (`rate << subshift` at most 1 MHz), into `words` words; while keyed, until the unkey |
+| `txstream` `{rate, port, format, skew_ns, timeout_s}` | I/Q from UDP (above): band 0, while keyed in `tone` and checked; returns when the stream ends, unkeyed |
 
 Binary WebSocket frames from the page that keyed: `u8` 1, `u8` 0, then 16-bit mono audio at
 16 kHz; or `u8` 2, `u8` 0, then 16-bit I, Q pairs at 48 kHz. At most 4096 bytes a frame.
@@ -207,7 +267,8 @@ The `stats` event carries `tx`: `allowed`, `ranges`, `keyed`, `checking`, `verif
 `mode`, `lo_hz`, `offset_hz`, `power_db`, `pa`, `secs`, `limit_s`, `peak` and `mic_peak`
 (0..1), `fifo_ms`, `underruns` and `late` (the player), `short` (gaps in the page's input),
 `carrier_db` and `null_db` (dBFS on the receiver), `zero`, `rate_ppm` (how much faster than nominal
-the server reads the page's audio), `why` (why it last unkeyed).
+the server reads the page's audio), `why` (why it last unkeyed), `stream` (`on`, `rate`, `port`,
+`from`, `rx` and `pushed` bytes, `under` samples starved, `drops` datagrams lost, `played` slots).
 
 `GET /api/iq/N` returns the N (1..256) latest slices of the ring as they came from the radio: a
 32-byte header (`W1IQ`, `u32` 1, `f64` centre Hz, `u32` sample rate, `u32` samples, `u64` the
@@ -237,5 +298,5 @@ first slice's number), then `int16` I, Q pairs. It is how the bench measures.
   constant (20; 40 with the MT7976 detector path of rfmodes.h set up) whatever the power, and the
   chain in its TX-detector state (0x010 = 0xa0f803c7) drops the output 36 dB [measured]. Its path
   is not complete yet.
-- A wider player: 48 kHz is what the control mailbox comfortably carries; the I/Q DAC itself
-  could run faster.
+- A wider player on 5 and 6 GHz: the network stream is 2.4 GHz only (DSP core 0), and the WM's
+  own player, fed through the control mailbox, is the rest's 48 kHz.

@@ -152,7 +152,7 @@ GET  /ws                             WebSocket: the same commands as text (an "i
 | `gps_data` | what the receiver last said |
 | `efr32_identify` | the EFR32's firmware |
 | `restart` | stop the stream and restart the unit |
-| `tx`, `txset`, `cw` | the transmitter: [transmit.md](transmit.md) |
+| `tx`, `txset`, `cw`, `txhop`, `txloop`, `txstream` | the transmitter: [transmit.md](transmit.md) |
 
 Binary frames are little-endian. A spectrum frame: 32 bytes (`u8` 1, `u8` flags, `u16`,
 `u32` sequence, `f64` centre Hz, `u32` sample rate, `u16` bins, `u16` transforms, `u32`,

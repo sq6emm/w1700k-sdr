@@ -53,6 +53,54 @@
 #define TX_AUDIO_RATE 16000U
 #define TX_UP (TX_RATE / TX_AUDIO_RATE)
 #define TX_CORE_HZ 720000000U
+/* The transmit stream (probe_page.h MT7996_PROBE_TXS_*, firmware/stream/txs.h) and DSP core 0's
+ * player of it (firmware/dsp/occ_layout.h OCC_BENCH_STREAM). */
+#define TXS_CTL 0x0090fed0U
+#define TXS_RUN 0x54535854U		/* 'TXST' */
+#define TXS_STATE 0x0090fed4U
+#define TXS_DST 0x0090fed8U
+#define TXS_SLOTS 0x0090fedcU
+#define TXS_SLOT_BYTES 0x0090fee0U
+#define TXS_FILLED 0x0090fee4U
+#define TXS_PLAYED_AT 0x0090fee8U
+#define TXS_FILLED_AT 0x0090feecU
+#define TXS_DST2 0x0090fef8U
+#define TXS_SLOTS2 0x0090fefcU
+#define TXS_SLOT 4096U			/* a host packet (the WM ring's largest) a slot */
+/* 16 slots, 64 KiB: 4 ms at 8 MS/s, over the 2.4 ms the host's packets now and then take
+ * [measured], 10 in the DSP core's DTCM and 6 in its ITCM (occ_layout.h OCC_TXS_RING*) */
+#define TXS_NSLOTS1 10U
+#define TXS_NSLOTS2 6U
+#define TXS_NSLOTS (TXS_NSLOTS1 + TXS_NSLOTS2)
+#define DSP_HZ 640000000.0		/* the DSP cores' clock */
+#define DSP_ENABLE 0x81020010U		/* hw/mt7996/dsp.h: bit b, core b enabled */
+#define DSP_RESET 0x81020014U		/* bit b, core b held in reset */
+#define DSP0 0x86200000U		/* core 0's DTCM, MCU view */
+#define DSP0_ITCM 0x86000000U		/* and its ITCM */
+#define DSP_OWN_DTCM 0x00200000U	/* the core's own address of its DTCM (its ITCM at 0) */
+#define DSP_MAGIC 0x3143434fU		/* 'OCC1' at its offset 0 */
+#define DSP_STATE 0x04U			/* 1 while it serves */
+#define DSP_REQ 0x40U
+#define DSP_FLAGS 0x44U
+#define DSP_DONE 0x60U
+#define DSP_B_ADDR 0x70U
+#define DSP_B_ADDR2 0x74U
+#define DSP_B_COUNT 0x78U
+#define DSP_B_MODE 0x7cU
+#define DSP_B_VALUE2 0x84U
+#define DSP_B_STREAM 4U
+#define DSP_TXS_FILLED 0xa0U
+#define DSP_TXS_PLAYED 0xa4U
+#define DSP_TXS_STOP 0xa8U
+#define DSP_TXS_UNDER 0xacU
+#define DSP_TXS_SLOTS 0xb0U
+#define DSP_TXS_SLOT_BYTES 0xb4U
+#define DSP_TXS_ZERO 0xb8U
+#define DSP_TXS_ADDR 0xc0U		/* the slots' own addresses, 16 words */
+#define DSP_TXS_RING 0x5000U		/* in the DTCM */
+#define DSP_TXS_RING2 0x8000U		/* in the ITCM */
+#define OCC_ONOFF 0x0090b000U		/* the occupancy's on word: the stream needs it off (its ring is
+					 * the occupancy's report and snapshot) */
 #define TX_SUBSHIFT 2U			/* four linear steps a sample in the firmware */
 
 /* ---- keying: the writes ---- */

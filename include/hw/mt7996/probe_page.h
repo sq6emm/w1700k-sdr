@@ -485,7 +485,36 @@
 #define MT7996_PROBE_TXP_RING_BYTES       0x1700u
 #define MT7996_PROBE_TXP_RING_SAMPLES     (MT7996_PROBE_TXP_RING_BYTES / 2u)
 
-/* Free in the probe page: 0x0090fed0..0x0090ffff (nothing of ours uses it). */
+/* ------------------------------------------------------------------------
+ * 0x0090fed0: the transmit stream (firmware/stream/txs.h): the host's WM command ring into a DSP
+ * core's DTCM, SLOTS slots of SLOT_BYTES from DST, for the player there. To start: DST, SLOTS,
+ * SLOT_BYTES, PLAYED_AT (the player's count of slots played, a DTCM word) and FILLED_AT (where
+ * FILLED is mirrored for it), then CTL = RUN. Anything else in CTL stops it. Refused (STATE
+ * REFUSED) unless the guard's transmit refusals are lifted and every address is in the DTCM of a
+ * DSP core that runs. [ours]
+ * ------------------------------------------------------------------------ */
+#define MT7996_PROBE_TXS_BASE             0x0090fed0u
+#define MT7996_PROBE_TXS_CTL              (MT7996_PROBE_TXS_BASE + 0x00u)
+#define   MT7996_PROBE_TXS_RUN_MAGIC      0x54535854u	/* 'TXST' */
+#define MT7996_PROBE_TXS_STATE            (MT7996_PROBE_TXS_BASE + 0x04u)
+#define   MT7996_PROBE_TXS_ST_OFF         0u
+#define   MT7996_PROBE_TXS_ST_RUNNING     1u
+#define   MT7996_PROBE_TXS_ST_REFUSED     3u
+#define MT7996_PROBE_TXS_DST              (MT7996_PROBE_TXS_BASE + 0x08u)	/* MCU address of slot 0 */
+#define MT7996_PROBE_TXS_SLOTS            (MT7996_PROBE_TXS_BASE + 0x0cu)	/* slots at DST, one after the other */
+#define   MT7996_PROBE_TXS_SLOTS_MAX      16u	/* SLOTS + SLOTS2, 2.. this */
+#define MT7996_PROBE_TXS_SLOT_BYTES       (MT7996_PROBE_TXS_BASE + 0x10u)	/* 16..16368, a multiple of 16 */
+#define MT7996_PROBE_TXS_FILLED           (MT7996_PROBE_TXS_BASE + 0x14u)	/* slots landed, ever */
+#define MT7996_PROBE_TXS_PLAYED_AT        (MT7996_PROBE_TXS_BASE + 0x18u)
+#define MT7996_PROBE_TXS_FILLED_AT        (MT7996_PROBE_TXS_BASE + 0x1cu)
+#define MT7996_PROBE_TXS_SHORT            (MT7996_PROBE_TXS_BASE + 0x20u)	/* packets that were not a whole slot */
+#define MT7996_PROBE_TXS_DIDX0            (MT7996_PROBE_TXS_BASE + 0x24u)	/* RX1's index after the reset (0) */
+#define MT7996_PROBE_TXS_DST2             (MT7996_PROBE_TXS_BASE + 0x28u)	/* MCU address of slot SLOTS */
+#define MT7996_PROBE_TXS_SLOTS2           (MT7996_PROBE_TXS_BASE + 0x2cu)	/* slots at DST2 (0: none) */
+#define MT7996_PROBE_TXS_END              (MT7996_PROBE_TXS_BASE + 0x30u)
+/* RX ring 1's descriptors while it runs, 16 bytes each (mcu_dma.h's layout): SLOTS_MAX of them,
+ * to the probe page's end. */
+#define MT7996_PROBE_TXS_DESC             0x0090ff00u
 
 /* ------------------------------------------------------------------------
  * WA blob slots (WA ILM tail; MCU and WA see the same addresses)

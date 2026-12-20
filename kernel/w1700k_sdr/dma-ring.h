@@ -45,6 +45,8 @@ void sdr_dma_ring_free_quiesced(struct sdr_dma_ring *ring);
  */
 int sdr_dma_tx_submit(struct sdr_dma_ring *ring, const void *packet, size_t bytes);
 int sdr_dma_tx_reap(struct sdr_dma_ring *ring);
+/* Packets submitted and not yet reaped. */
+u32 sdr_dma_tx_queued(const struct sdr_dma_ring *ring);
 
 /*
  * The WM event ring, the only RX ring, is the stream ring: behind its

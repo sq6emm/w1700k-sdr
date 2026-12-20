@@ -24,6 +24,7 @@ function txShowMode() {
   show('.tx-fm', txs.mode === 'fm');
   show('.tx-tone', txs.mode === 'tone');
   show('.tx-iq', txs.mode === 'iq');
+  show('.tx-netiq', txs.mode === 'iq' && $('netiq').checked);
   show('.tx-cw', txs.mode === 'cw');
   show('.tx-hell', txs.mode === 'hell');
   show('.tx-hellwide', txs.mode === 'hell' && $('hellwide').checked);
@@ -205,6 +206,7 @@ async function txOn() {
   if (txs.busy || txs.keyed) return;
   if (txs.state && !txs.state.allowed) { log('Transmitter: off on this unit (see the note in its panel)', true); return; }
   if (txVoice() && !(await micStart())) return;
+  if (txs.mode === 'iq' && $('netiq').checked) return txStream();
   if (txs.mode === 'iq' && !txs.iqData) { log('Transmitter: choose an I/Q file first', true); return; }
   if (txs.mode === 'hell' && $('hellwide').checked) return txHop();
   txs.busy = true;
@@ -236,6 +238,28 @@ async function txHop() {
   });
   txs.keyed = false; txShowButton();
   if (r) log('Transmitter: the whole-band HELL ended');
+}
+
+// I/Q from the network (kernel/w1700k_sdr/web.c tx_stream): key a carrier, wait for the chain's
+// check, then the request runs until the stream ends (the data stops, or Stop unkeys)
+async function txStream() {
+  if (!band || band.band !== 0) { log('Transmitter: the network I/Q is 2.4 GHz only (DSP core 0)', true); return; }
+  txs.busy = true; txs.keyed = true;
+  txShowButton('Keying…');
+  const r = await run('tx', { on: true, mode: 'tone', tone: 1000, offset: 0, power: +$('txpower').value });
+  if (!r) { txs.busy = false; txs.keyed = false; txShowButton(); return; }
+  for (let i = 0; i < 80 && !(txs.state && txs.state.keyed && txs.state.verified); i++) {
+    if (!txs.keyed) { txs.busy = false; return; }
+    await new Promise((ok) => setTimeout(ok, 250));
+  }
+  txs.busy = false;
+  if (!txs.state || !txs.state.verified) { log('Transmitter: the chain\'s check did not finish', true); txOff('no check'); return; }
+  txShowButton();
+  const rate = +$('netrate').value, port = +$('netport').value || 5555;
+  log(`Transmitter: waiting for I/Q on UDP port ${port}, ${rate / 1e6} MS/s ${$('netfmt').value}`);
+  const s = await run('txstream', { rate, port, format: $('netfmt').value, skew_ns: +$('netskew').value });
+  txs.keyed = false; txShowButton();
+  if (s) log('Transmitter: the network I/Q ended');
 }
 
 async function txOff(why) {
@@ -273,7 +297,8 @@ window.txStats = (t) => {
   const parts = [];
   if (t.keyed) {
     parts.push(t.checking ? 'checking the chain…' : `ON AIR ${(t.secs).toFixed(0)} s / ${t.limit_s.toFixed(0)} s`);
-    if (t.hell && t.hell.hopping) parts.push(`HELL across ${(t.hell.lo / 1e6).toFixed(1)}–${(t.hell.hi / 1e6).toFixed(1)} MHz from band ${t.band}, ${t.hell.hops_s} hops/s`);
+    if (t.stream && t.stream.on) parts.push(`network I/Q ${(t.stream.rate / 1e6).toFixed(2)} MS/s` + (t.stream.from ? ` from ${t.stream.from}, ${(t.stream.rx / 1e6).toFixed(0)} MB, starved ${t.stream.under}, lost ${t.stream.drops}` : `, waiting on UDP port ${t.stream.port}`));
+    else if (t.hell && t.hell.hopping) parts.push(`HELL across ${(t.hell.lo / 1e6).toFixed(1)}–${(t.hell.hi / 1e6).toFixed(1)} MHz from band ${t.band}, ${t.hell.hops_s} hops/s`);
     else parts.push(`${t.mode.toUpperCase()} ${((t.lo_hz + t.offset_hz) / 1e6).toFixed(6)} MHz`);
     parts.push(`${t.power_db.toFixed(0)} dB (PA ${t.pa.toString(16)})`);
     if (t.verified) parts.push(`carrier null ${(t.null_db - t.carrier_db).toFixed(0)} dBc`);
@@ -372,4 +397,5 @@ txLabels();
 
 ['helltext', 'hellrate', 'hellwidth', 'hellrow', 'hellchars'].forEach((id) => $(id).addEventListener('input', txHellInfo));
 $('hellwide').addEventListener('change', txShowMode);
+$('netiq').addEventListener('change', txShowMode);
 txHellInfo();

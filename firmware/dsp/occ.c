@@ -351,6 +351,57 @@ static void bench(void)
 		W(OCC_BENCH_MISMATCH) = bad;
 		return;
 	}
+	if (mode == OCC_BENCH_STREAM) {
+		const volatile uint16_t *slot;
+		uint32_t slots = W(OCC_TXS_SLOTS), samples = W(OCC_TXS_SLOT_BYTES) / 2u, z = W(OCC_TXS_ZERO);
+		uint32_t zi = (z & 0xffu) * 0x01010101u, zq = (z >> 8 & 0xffu) * 0x01010101u;
+		uint32_t period = vb, p = W(OCC_TXS_PLAYED), k = 0, under = 0, at, h;
+
+		if (slots < 2u || slots > OCC_TXS_SLOTS_MAX || !samples || samples > 0x2000u)
+			return;
+		for (k = 0; k < slots; k++) {	/* each slot inside the ITCM or the DTCM */
+			uint32_t s0 = W(OCC_TXS_ADDR + 4u * k), s1 = s0 + samples * 2u;
+
+			if (s0 & 3u || !((s1 <= 0x10000u) || (s0 >= DTCM && s1 <= DTCM + 0x10000u)))
+				return;
+		}
+		k = 0;
+		W(OCC_TXS_UNDER) = 0;
+		t0 = cycles();
+		at = t0;
+		while (!W(OCC_TXS_STOP)) {
+			if (W(OCC_TXS_FILLED) == p) {
+				while ((int32_t)(cycles() - at) < 0)
+					;
+				*a = zi;
+				*b = zq;
+				at += period;
+				if (p)		/* the wait for the first slot is no underrun */
+					W(OCC_TXS_UNDER) = ++under;
+				continue;
+			}
+			slot = (const volatile uint16_t *)W(OCC_TXS_ADDR + 4u * k);
+			for (uint32_t i = 0; i < samples; i++) {
+				h = slot[i];
+				while ((int32_t)(cycles() - at) < 0)
+					;
+				*a = (uint32_t)(h & 0xffu) * 0x01010101u;
+				*b = (uint32_t)(h >> 8) * 0x01010101u;
+				at += period;
+				if ((int32_t)(cycles() - at) > 0)
+					bad++;
+			}
+			if (++k == slots)
+				k = 0;
+			W(OCC_TXS_PLAYED) = ++p;
+		}
+		*a = zi;
+		*b = zq;
+		W(OCC_TXS_UNDER) = under;
+		W(OCC_CYCLES) = cycles() - t0;
+		W(OCC_BENCH_MISMATCH) = bad;
+		return;
+	}
 	u0 = US_COUNTER;
 	t0 = cycles();
 	if (mode == OCC_BENCH_READ)

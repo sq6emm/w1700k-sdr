@@ -14,6 +14,7 @@
 #include "hw/mt7996/fw_format.h"
 #include "hw/mt7996/host.h"
 #include "hw/mt7996/mcu_cmd.h"
+#include "hw/mt7996/wfdma.h"
 
 #define SDR_FWDL_TIMEOUT_NS (30ULL * NSEC_PER_SEC)
 /* Bounds the loop even when the clock does not advance. */
@@ -31,6 +32,8 @@ struct sdr_fwdl {
 	struct sdr_mmio io;
 	struct sdr_dma_ring *tx, *wm, *rx;
 	struct mutex lock;
+	struct mutex wm_lock;	/* the WM ring: a download, or a push */
+	bool streaming;		/* lock is held by a stream, which leaves the WM ring alone */
 	struct sdr_fwdl_result progress;
 	u64 began, budget_ns;
 	u32 polls;
@@ -77,6 +80,7 @@ int sdr_fwdl_alloc(struct pci_dev *pdev, const struct sdr_mmio *io,
 		return ret;
 	}
 	mutex_init(&loader->lock);
+	mutex_init(&loader->wm_lock);
 	*out = loader;
 	return 0;
 }
@@ -476,6 +480,8 @@ int sdr_fwdl_run(struct sdr_fwdl *loader, const struct sdr_fwdl_request *req,
 	patch = req->container == SDR_FWDL_PATCH;
 	if (!mutex_trylock(&loader->lock))
 		return -EBUSY;
+	mutex_lock(&loader->wm_lock);	/* a push that began under a stream finishes first */
+	mutex_unlock(&loader->wm_lock);
 	if (loader->spent || (!patch && (loader->started & (1U << req->ram_type)))) {
 		ret = -EALREADY;
 		goto out;
@@ -512,16 +518,78 @@ int sdr_fwdl_stream_begin(struct sdr_fwdl *loader, struct sdr_dma_ring **rx)
 		return -EINVAL;
 	if (!mutex_trylock(&loader->lock))
 		return -EBUSY;
-	ret = sdr_fwdl_rings(loader);
+	/* The rings a stream uses: the WM ring may hold pushed packets the WM has not taken. */
+	ret = sdr_dma_ring_check(loader->tx, &loader->pdev->dev, SDR_DMA_FWDL_TX);
+	if (!ret)
+		ret = sdr_dma_ring_check(loader->rx, &loader->pdev->dev, SDR_DMA_WM_RX);
 	if (ret) {
 		mutex_unlock(&loader->lock);
 		return ret;
 	}
 	*rx = loader->rx;
+	WRITE_ONCE(loader->streaming, true);
 	return 0;
 }
 
 void sdr_fwdl_stream_end(struct sdr_fwdl *loader)
 {
+	mutex_lock(&loader->wm_lock);
+	WRITE_ONCE(loader->streaming, false);
+	mutex_unlock(&loader->wm_lock);
 	mutex_unlock(&loader->lock);
+}
+
+/* MCU_DMA0 RX ring 1 (BASE, CNT, CIDX, DIDX) in the BAR's fixed window: no remap, so safe beside
+ * the stream's pump. */
+#define SDR_MCU_RX1 (MT7996_BAR_MCU_DMA0 + 0x510u)
+
+int sdr_fwdl_push(struct sdr_fwdl *loader, const u8 *data, u32 bytes, u32 chunk,
+		  u32 *accepted, u32 *queued)
+{
+	bool locked;
+	u32 done = 0;
+	int ret;
+
+	*accepted = 0;
+	*queued = 0;
+	if (!loader || !data || !bytes || chunk < 16 || chunk > MT7996_WFDMA_TX_CMD_MAX || chunk % 16)
+		return -EINVAL;
+	mutex_lock(&loader->wm_lock);
+	locked = mutex_trylock(&loader->lock);
+	if (!locked && !READ_ONCE(loader->streaming)) {
+		mutex_unlock(&loader->wm_lock);
+		return -EBUSY;	/* a download */
+	}
+	/* not sdr_dma_ring_check: packets the WM has not taken yet are no fault here */
+	ret = sdr_dma_tx_reap(loader->wm);
+	if (ret > 0)
+		ret = 0;
+	if (!ret) {
+		/*
+		 * No more on the ring than MCU_DMA0 RX ring 1 has descriptors for: a packet the MCU
+		 * side fetches with no descriptor to put it in holds that whole engine, TX0 (the
+		 * receiver's stream) included, until one comes [measured]. The packets queued here
+		 * and not yet taken each have one of the free ones, [DIDX, CIDX).
+		 */
+		u32 cnt = loader->io.ops->read32(loader->io.ctx, SDR_MCU_RX1 + 4) & 0xfff;
+		u32 cidx = loader->io.ops->read32(loader->io.ctx, SDR_MCU_RX1 + 8) & 0xfff;
+		u32 didx = loader->io.ops->read32(loader->io.ctx, SDR_MCU_RX1 + 12) & 0xfff;
+		u32 room = cnt && cidx < cnt && didx < cnt ? (cidx + cnt - didx) % cnt : 0;
+
+		while (!ret && done < bytes && sdr_dma_tx_queued(loader->wm) < room) {
+			u32 n = min(chunk, bytes - done);
+
+			ret = sdr_dma_tx_submit(loader->wm, data + done, n);
+			if (!ret)
+				done += n;
+		}
+	}
+	if (ret == -ENOSPC)
+		ret = 0;
+	*accepted = done;
+	*queued = sdr_dma_tx_queued(loader->wm);
+	if (locked)
+		mutex_unlock(&loader->lock);
+	mutex_unlock(&loader->wm_lock);
+	return ret;
 }
