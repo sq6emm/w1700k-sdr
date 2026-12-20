@@ -34,6 +34,8 @@
       <label><span data-t="fps">Frames/s</span>
         <select id="fps"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option></select></label>
       <label><input id="peak" type="checkbox" checked> <span data-t="peak">Peak</span></label>
+      <label title="The waterfall drawn from each bin's peak in the frame, not its mean: a signal there only part of the time (a hopping carrier, the whole-band HELL) shows at full strength"><input id="fallpeak" type="checkbox"> Peak waterfall</label>
+      <button id="zoom" title="625 kHz around the listening frequency (or the TX frequency), in bins of 153 Hz: narrow signals, CW, SSB and HELL text show here">Zoom 625 kHz</button>
       <button id="unzoom" data-t="unzoom">Whole band</button>
       <span class="hint" data-t="scopehint">Wheel: zoom · drag: pan · click: listen there · double click: centre the receiver there</span>
     </div>
@@ -106,7 +108,7 @@
       <div class="row modes" id="txmodes">
         <button data-txmode="cw">CW</button><button data-txmode="usb">USB</button><button data-txmode="lsb">LSB</button>
         <button data-txmode="am">AM</button><button data-txmode="fm">FM</button>
-        <button data-txmode="tone">Tone</button><button data-txmode="twotone">2-tone</button><button data-txmode="iq">I/Q</button>
+        <button data-txmode="tone">Tone</button><button data-txmode="twotone">2-tone</button><button data-txmode="iq">I/Q</button><button data-txmode="hell" title="text drawn on a waterfall">HELL</button>
       </div>
       <label class="field"><span>TX frequency (MHz)</span>
         <input id="txfreq" type="number" step="0.000001" inputmode="decimal"></label>
@@ -125,6 +127,27 @@
       <div class="tx-iq">
         <label class="field"><span>I/Q file (WAV, stereo 16-bit, 48 kHz)</span><input id="txfile" type="file" accept=".wav,audio/wav"></label>
         <label><input id="txloop" type="checkbox" checked> loop</label>
+      </div>
+      <div class="tx-hell">
+        <label class="field"><span>Text ('|' a new line)</span><input id="helltext" type="text" value="CQ DE SQ6EMM" maxlength="256"></label>
+        <label class="field" title="the player's sample rate: the widest text it can draw is 90 % of it"><span>Player rate</span>
+          <select id="hellrate"><option value="48000">48 kHz</option><option value="96000" selected>96 kHz</option></select></label>
+        <label class="field" title="how wide the text is on the waterfall, centred on the TX frequency (both sides of it: I/Q)"><span>Width (Hz)</span>
+          <input id="hellwidth" type="number" step="1000" value="80000" min="1000" max="86400"></label>
+        <label class="field" title="how long a row of pixels lasts: longer rows read on a slower waterfall"><span>Row (ms)</span>
+          <input id="hellrow" type="number" step="10" value="150" min="5" max="2000"></label>
+        <label class="field"><span>Characters a line</span>
+          <input id="hellchars" type="number" value="8" min="1" max="32"></label>
+        <label class="row" title="5 and 6 GHz only: the other MT7977 transmits, its own synthesizer hopping from column to column, so the text can be as wide as the band the receiver shows (no zoom needed). The receiver stays where it is."><input id="hellwide" type="checkbox"> across the whole band (6 cm: the other 5/6 GHz chip transmits)</label>
+        <label class="field tx-hellwide"><span>Text width (MHz)</span>
+          <input id="hellwidemhz" type="number" step="1" value="30" min="0.1" max="300"></label>
+        <p class="hint tx-hellwide">The whole-band text: rows of 2 s (a Row under 500 ms means 2 s), the waterfall at 10 frames/s from the peaks. Power 0 dB shows it best.</p>
+        <div class="row">
+          <label><input id="hellrepeat" type="checkbox"> repeat</label>
+          <label title="for a waterfall that scrolls up"><input id="hellflip" type="checkbox"> flip</label>
+          <span class="hint" id="hellinfo"></span>
+        </div>
+        <div class="hint">Transmit sends the text once (or until stopped, with repeat) and unkeys. See it on this page with <b>Zoom 625 kHz</b>: the whole band's bins are too wide for it.</div>
       </div>
       <div class="tx-cw">
         <label class="field"><span>Text to send</span><input id="cwtext" type="text" value="VVV DE SQ6EMM"></label>

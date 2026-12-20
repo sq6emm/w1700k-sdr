@@ -150,6 +150,7 @@ function setValue(el, value) { if (!editing.has(el.id) && document.activeElement
 
 function onStatus(s) {
   status = s;
+  if (s.spectrum) $('zoom').classList.toggle('sel', !!s.spectrum.zoom);
   const r = s.radio || {};
   const was = band;
   band = r.loaded && r.bands ? r.bands[r.band] : null;
@@ -298,9 +299,14 @@ function onBinary(buf) {
   const bins = d.getUint16(20, true), last = frame;
   frame = {
     seq: d.getUint32(4, true), center: d.getFloat64(8, true), rate: d.getUint32(16, true), bins,
-    blocks: d.getUint16(22, true), floor: d.getFloat32(28, true),
+    blocks: d.getUint16(22, true), floor: d.getFloat32(28, true), zoomed: !!(d.getUint8(1) & 2),
     mean: new Uint8Array(buf, 32, bins), peak: new Uint8Array(buf, 32 + bins, bins),
   };
+  // a zoomed frame (the demodulator's 625 kHz): the view stays within it
+  if (frame.zoomed && (!last || !last.zoomed || last.center !== frame.center
+      || view.lo < frame.center - frame.rate / 2 || view.hi > frame.center + frame.rate / 2)) {
+    view = { lo: frame.center - frame.rate / 2, hi: frame.center + frame.rate / 2 };
+  } else if (!frame.zoomed && last && last.zoomed) resetView();
   if (last && (last.center !== frame.center || last.rate !== frame.rate)) {
     // another band, rate or centre: what was drawn is of other frequencies
     fctx.fillStyle = '#000';
@@ -315,7 +321,7 @@ function drawWaterfall() {
   const [lo, hi] = dbRange();
   fctx.drawImage(fall, 0, 0, w, h - 1, 0, 1, w, h - 1);
   if (!row || row.width !== w) row = fctx.createImageData(w, 1);
-  const px = new Uint32Array(row.data.buffer), col = columns(frame.mean, frame, w);
+  const px = new Uint32Array(row.data.buffer), col = columns($('fallpeak').checked ? frame.peak : frame.mean, frame, w);
   const scale = 255 / (hi - lo);
   for (let x = 0; x < w; x++) {
     if (!col[x]) { px[x] = 0xff000000; continue; }
@@ -438,8 +444,27 @@ $('plot').addEventListener('pointerup', (e) => {
   clickTimer = setTimeout(() => listenAt(hz), 250);   // unless a second click makes it a double click
 });
 $('plot').addEventListener('dblclick', (e) => { clearTimeout(clickTimer); if (band) tune(hzAt(e)); });
-$('unzoom').addEventListener('click', () => { resetView(); drawSpectrum(); });
-['dbmin', 'dbmax', 'peak'].forEach((id) => $(id).addEventListener('input', () => { localStorage.setItem(id, id === 'peak' ? $(id).checked : $(id).value); drawSpectrum(); }));
+$('unzoom').addEventListener('click', () => {
+  if (status && status.spectrum && status.spectrum.zoom) run('spectrum', { zoom: false }, true);
+  resetView(); drawSpectrum();
+});
+// Zoom: the spectrum becomes the demodulator's channel, 625 kHz around its frequency; with no
+// listening frequency yet, the transmitter's (or the view's middle) becomes it
+$('zoom').addEventListener('click', async () => {
+  const on = !(status && status.spectrum && status.spectrum.zoom);
+  if (on) {
+    let hz = demod.hz;
+    const lo = band ? band.lo_hz : 0, half = band ? band.sample_rate * 0.48 : 0;
+    if (!hz || Math.abs(hz - lo) > half) {
+      const tx = $('txfreq') && +$('txfreq').value ? Math.round(+$('txfreq').value * 1e6) : 0;
+      hz = tx && Math.abs(tx - lo) < half ? tx : Math.round((view.lo + view.hi) / 2);
+      await run('demod', { hz }, true);
+    }
+  }
+  await run('spectrum', { zoom: on }, true);
+  run('status', {}, true);
+});
+['dbmin', 'dbmax', 'peak', 'fallpeak'].forEach((id) => $(id).addEventListener('input', () => { localStorage.setItem(id, $(id).type === 'checkbox' ? $(id).checked : $(id).value); drawSpectrum(); }));
 
 // ---- the demodulator and its audio ----
 let actx = null, gainNode = null, playAt = 0, lastGaps = 0, heardGaps = 0, underruns = 0;
@@ -621,6 +646,7 @@ document.addEventListener('visibilitychange', watch);
 window.addEventListener('resize', resize);
 for (const id of ['dbmin', 'dbmax']) if (localStorage.getItem(id)) $(id).value = localStorage.getItem(id);
 if (localStorage.getItem('peak')) $('peak').checked = localStorage.getItem('peak') === 'true';
+if (localStorage.getItem('fallpeak')) $('fallpeak').checked = localStorage.getItem('fallpeak') === 'true';
 makePalette();
 applyLanguage();
 resize();

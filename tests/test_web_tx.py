@@ -6,6 +6,7 @@ table, the keying recipe and the rules file.
 The modulators' output is what the firmware's player takes (8-bit I, Q at 48 kHz); a signal's
 place in it is its place relative to the LO on the air.
 """
+import re
 import os
 from pathlib import Path
 import shutil
@@ -214,6 +215,58 @@ class WebTx(unittest.TestCase):
         self.assertEqual(allowed(2500e6, 2500.001e6), 1)
         self.assertEqual(int(self.tool('allowed', rules.with_name('none'), 0, 0).split()[0]), -1)
 
+
+
+    def hell(self, text, rate=96000, width=40000, row_ms=20, chars=8, *extra):
+        out = self.tool('hell', text, rate, width, row_ms, chars, *extra).splitlines()
+        info = dict(zip(out[-1].split()[1::2], out[-1].split()[2::2]))
+        return out[:-1], info
+
+    @staticmethod
+    def font_rows(line, chars):
+        """The rows a line should show, top first, from the glyphs in kernel/w1700k_sdr/webtx.h."""
+        src = (ROOT / 'kernel/w1700k_sdr/webtx.h').read_text()
+        body = src[src.index('webtx_font[59][5] = {'):]
+        body = body[body.index('{') + 1:body.index('};')]
+        glyphs = [[int(v, 16) for v in g.split(',')] for g in re.findall(r'\{([^}]*)\}', body)]
+        cols = []
+        for ch in line.upper():
+            cols += glyphs[ord(ch) - 32] + [0]
+        cols = cols[:-1]
+        left = (6 * chars - 1 - len(cols)) // 2
+        rows = []
+        for r in range(7):
+            rows.append('.' * left + ''.join('#' if c >> r & 1 else '.' for c in cols)
+                        + '.' * (6 * chars - 1 - left - len(cols)))
+        return rows
+
+    def test_hell_draws_the_text_upright_on_a_waterfall_that_scrolls_down(self):
+        rows, info = self.hell('HI SQ6EMM', 96000, 40000, 20, 6)
+        # sent: the last line first, its bottom row first; a waterfall shows the newest on top
+        shown = rows[::-1]
+        self.assertEqual(len(shown), 2 * 9)
+        want = self.font_rows('HI', 6) + ['.' * 35] * 2 + self.font_rows('SQ6EMM', 6) + ['.' * 35] * 2
+        self.assertEqual(shown, want, '\n' + '\n'.join(shown))
+        self.assertEqual(info['clipped'], '0', 'no row overloads the 8-bit DAC')
+        self.assertGreater(int(info['peak']), 60, 'and the DAC is used')
+
+    def test_hell_flipped_is_upright_on_a_waterfall_that_scrolls_up(self):
+        rows, _ = self.hell('AB|C', 48000, 20000, 20, 3, 'flip')
+        self.assertEqual(rows, self.font_rows('AB', 3) + ['.' * 17] * 2 + self.font_rows('C', 3) + ['.' * 17] * 2)
+
+    def test_hell_fills_the_width_at_every_rate_and_off_the_centre(self):
+        for rate, width, offset in ((48000, 20000, 0), (192000, 160000, 0), (96000, 30000, 8000)):
+            with self.subTest(rate=rate):
+                rows, info = self.hell('W1700K', rate, width, 20, 6, f'offset={offset}')
+                self.assertEqual(rows[::-1][:7], self.font_rows('W1700K', 6))
+                self.assertEqual(info['rate'], str(rate))
+
+    def test_hell_breaks_lines_at_spaces(self):
+        rows, _ = self.hell('ONE TWO THREE', 96000, 40000, 20, 5)
+        shown = rows[::-1]
+        self.assertEqual(len(shown), 3 * 9)
+        for k, word in enumerate(('ONE', 'TWO', 'THREE')):
+            self.assertEqual(shown[9 * k:9 * k + 7], self.font_rows(word, 5))
 
 if __name__ == '__main__':
     unittest.main()

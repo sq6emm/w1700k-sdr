@@ -25,12 +25,14 @@ function txShowMode() {
   show('.tx-tone', txs.mode === 'tone');
   show('.tx-iq', txs.mode === 'iq');
   show('.tx-cw', txs.mode === 'cw');
+  show('.tx-hell', txs.mode === 'hell');
+  show('.tx-hellwide', txs.mode === 'hell' && $('hellwide').checked);
 }
 
 function txLo() { return band ? band.lo_hz : (txs.state ? txs.state.lo_hz : 0); }
 
 function txSettings() {
-  return {
+  return Object.assign({
     mode: txs.mode,
     offset: +$('txoffset').value || 0,
     power: +$('txpower').value,
@@ -40,7 +42,22 @@ function txSettings() {
     dither: $('txdither').checked,
     iq_gain: +$('txiqg').value,
     iq_phase: +$('txiqp').value,
+  }, txs.mode === 'hell' ? txHell() : {});
+}
+
+// HELL's text and layout: taken while unkeyed, laid out at keying
+function txHell() {
+  const rate = +$('hellrate').value, width = Math.min(+$('hellwidth').value || 40000, 0.9 * rate);
+  return {
+    hell_text: $('helltext').value, hell_rate: rate, hell_width: width,
+    hell_row_ms: +$('hellrow').value || 150, hell_chars: +$('hellchars').value || 8,
+    hell_repeat: $('hellrepeat').checked, hell_flip: $('hellflip').checked,
   };
+}
+function txHellInfo() {
+  const h = txHell(), cols = 6 * h.hell_chars - 1, words = h.hell_text.trim() ? h.hell_text.split('|').length : 0;
+  const lines = Math.max(words, Math.ceil(h.hell_text.replace(/\|/g, '').length / h.hell_chars));
+  $('hellinfo').textContent = `${(h.hell_width / cols).toFixed(0)} Hz a column · about ${(lines * 9 * h.hell_row_ms / 1000).toFixed(0)} s`;
 }
 
 function txLabels() {
@@ -189,6 +206,7 @@ async function txOn() {
   if (txs.state && !txs.state.allowed) { log('Transmitter: off on this unit (see the note in its panel)', true); return; }
   if (txVoice() && !(await micStart())) return;
   if (txs.mode === 'iq' && !txs.iqData) { log('Transmitter: choose an I/Q file first', true); return; }
+  if (txs.mode === 'hell' && $('hellwide').checked) return txHop();
   txs.busy = true;
   txs.keyed = true;           // the microphone streams from now: the server takes it once keyed
   txShowButton('Keying…');
@@ -198,6 +216,26 @@ async function txOn() {
   if (!r) { txs.keyed = false; micStop(); iqStop(); txShowButton(); return; }
   log('Transmitter: on the air at ' + $('txfreq').value + ' MHz');
   txShowButton();
+}
+
+// HELL across the whole band: the other 5/6 GHz chip hops (kernel/w1700k_sdr/web.c tx_hop); the
+// request returns when the text is sent or the transmission is stopped
+async function txHop() {
+  if (!band || band.band === 0) { log('Transmitter: the whole-band HELL needs the receiver on 5 or 6 GHz', true); return; }
+  const h = txHell(), rate = band.sample_rate;
+  const width = Math.min(+$('hellwidemhz').value * 1e6 || 30e6, rate * 0.9);
+  txs.keyed = true; txShowButton();
+  if (!$('fallpeak').checked) { $('fallpeak').checked = true; localStorage.setItem('fallpeak', true); }  // the hops show in the peaks
+  // ~35 FFTs a frame at 10 frames/s: every hop of a row lands in each frame; 2 s rows: square letters
+  if (+$('fps').value > 10) { $('fps').value = '10'; run('spectrum', { fps: 10 }, true); }
+  log(`Transmitter: HELL across ${(width / 1e6).toFixed(1)} MHz from band ${band.band === 1 ? 2 : 1}`);
+  const r = await run('txhop', {
+    band: band.band === 1 ? 2 : 1, center_hz: band.lo_hz, width_hz: width, text: h.hell_text, chars: h.hell_chars,
+    row_ms: +$('hellrow').value >= 500 ? +$('hellrow').value : 2000, fill: 8, power: +$('txpower').value,
+    repeat: h.hell_repeat,
+  });
+  txs.keyed = false; txShowButton();
+  if (r) log('Transmitter: the whole-band HELL ended');
 }
 
 async function txOff(why) {
@@ -235,13 +273,15 @@ window.txStats = (t) => {
   const parts = [];
   if (t.keyed) {
     parts.push(t.checking ? 'checking the chain…' : `ON AIR ${(t.secs).toFixed(0)} s / ${t.limit_s.toFixed(0)} s`);
-    parts.push(`${t.mode.toUpperCase()} ${((t.lo_hz + t.offset_hz) / 1e6).toFixed(6)} MHz`);
+    if (t.hell && t.hell.hopping) parts.push(`HELL across ${(t.hell.lo / 1e6).toFixed(1)}–${(t.hell.hi / 1e6).toFixed(1)} MHz from band ${t.band}, ${t.hell.hops_s} hops/s`);
+    else parts.push(`${t.mode.toUpperCase()} ${((t.lo_hz + t.offset_hz) / 1e6).toFixed(6)} MHz`);
     parts.push(`${t.power_db.toFixed(0)} dB (PA ${t.pa.toString(16)})`);
     if (t.verified) parts.push(`carrier null ${(t.null_db - t.carrier_db).toFixed(0)} dBc`);
     if (txVoice() || t.mode === 'iq') parts.push(`buffer ${t.fifo_ms.toFixed(0)} ms`);
     if (txVoice() && Math.abs(t.rate_ppm || 0) >= 100) parts.push(`audio clock ${t.rate_ppm > 0 ? '+' : ''}${(t.rate_ppm / 1e4).toFixed(2)} %`);
     if (t.short) parts.push(`input gaps ${t.short}`);
     if (t.underruns) parts.push(`player starved ${t.underruns}`);
+    if ((t.mode === 'hell' || t.hell.hopping) && t.hell) parts.push(`HELL row ${t.hell.sent}/${t.hell.rows}, ${t.hell.left_s.toFixed(0)} s left`);
   } else if (t.why) parts.push('last: ' + t.why);
   $('txstate').textContent = parts.join(' · ');
   const peak = Math.max(t.peak || 0, txVoice() ? (txs.micPeak || 0) * Math.pow(10, $('txmic').value / 20) : 0);
@@ -261,7 +301,8 @@ window.txDraw = (ctx, w, h) => {
   const lo = txLo();
   if (!lo || !view.hi) return;
   const f = lo + (+$('txoffset').value || 0), x = xOf(f, w);
-  const width = { usb: [0, 2800], lsb: [-2800, 0], am: [-3000, 3000], fm: [-5500, 5500], twotone: [700, 1900] }[txs.mode];
+  const hw = txs.mode === 'hell' ? txHell().hell_width / 2 : 0;
+  const width = { usb: [0, 2800], lsb: [-2800, 0], am: [-3000, 3000], fm: [-5500, 5500], twotone: [700, 1900], hell: [-hw, hw] }[txs.mode];
   ctx.fillStyle = txs.keyed ? 'rgba(217,83,79,0.25)' : 'rgba(217,83,79,0.10)';
   if (width) { const a = xOf(f + width[0], w), b = xOf(f + width[1], w); ctx.fillRect(Math.min(a, b), 0, Math.max(2, Math.abs(b - a)), h); }
   ctx.strokeStyle = txs.keyed ? '#ff5a52' : 'rgba(217,83,79,0.6)';
@@ -271,7 +312,8 @@ window.txDraw = (ctx, w, h) => {
 
 // ---- the controls ----
 document.querySelectorAll('[data-txmode]').forEach((b) => b.addEventListener('click', () => {
-  if (txs.keyed && b.dataset.txmode !== txs.mode && (txVoice() !== ['usb', 'lsb', 'am', 'fm'].includes(b.dataset.txmode) || txs.mode === 'iq' || b.dataset.txmode === 'iq')) {
+  if (txs.keyed && b.dataset.txmode !== txs.mode && (txVoice() !== ['usb', 'lsb', 'am', 'fm'].includes(b.dataset.txmode)
+      || ['iq', 'hell'].includes(txs.mode) || ['iq', 'hell'].includes(b.dataset.txmode))) {
     log('Transmitter: stop transmitting to change to that mode', true);
     return;
   }
@@ -327,3 +369,7 @@ window.addEventListener('beforeunload', () => { if (txs.keyed) txOff('the page c
 txShowMode();
 txShowButton();
 txLabels();
+
+['helltext', 'hellrate', 'hellwidth', 'hellrow', 'hellchars'].forEach((id) => $(id).addEventListener('input', txHellInfo));
+$('hellwide').addEventListener('change', txShowMode);
+txHellInfo();

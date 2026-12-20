@@ -202,12 +202,36 @@ static inline int webdsp_spectrum_init(struct webdsp_spectrum *s, unsigned n)
 	return 0;
 }
 
+static inline void webdsp_spectrum_sum(struct webdsp_spectrum *s);
+
 /* One block of n sample words into the frame. */
 static inline void webdsp_spectrum_add(struct webdsp_spectrum *s, const uint16_t *words)
 {
+	webdsp_fft_load(&s->fft, words, s->x);
+	webdsp_spectrum_sum(s);
+}
+
+/* One block of n complex samples (re, im; 1 the converter's full scale, as the down-converter
+ * leaves them) into the frame: the zoomed spectrum. */
+static inline void webdsp_spectrum_add_iq(struct webdsp_spectrum *s, const float *iq)
+{
 	unsigned i, n = s->fft.n;
 
-	webdsp_fft_load(&s->fft, words, s->x);
+	for (i = 0; i < n; i++) {	/* in the transform's bit-reversed order, as webdsp_fft_load */
+		float w = s->fft.win[i] * WEBDSP_FULL_SCALE;
+		unsigned r = s->fft.rev[i];
+
+		s->x[2 * r] = iq[2 * i] * w;
+		s->x[2 * r + 1] = iq[2 * i + 1] * w;
+	}
+	webdsp_spectrum_sum(s);
+}
+
+/* The loaded block transformed and added to the frame. */
+static inline void webdsp_spectrum_sum(struct webdsp_spectrum *s)
+{
+	unsigned i, n = s->fft.n;
+
 	webdsp_fft_run(&s->fft, s->x);
 	for (i = 0; i < n; i++) {
 		float p = s->x[2 * i] * s->x[2 * i] + s->x[2 * i + 1] * s->x[2 * i + 1];

@@ -48,7 +48,7 @@ passing identity for that boot.
 | | |
 | --- | --- |
 | Receiver | Load radio (our firmware set, from the root, onto the unit's own ROM and calibration: about 2 s), Start/Stop, band 2.4/5/6 GHz, centre frequency, sample rate 40/80/160/320 Msps, AGC or LNA/LPF by hand, analog filter |
-| Spectrum and waterfall | the whole captured band, mean and peak, 1024 to 8192 points, 5 to 30 frames a second; wheel zooms, drag pans, double click centres the receiver there |
+| Spectrum and waterfall | the whole captured band, mean and peak, 1024 to 8192 points, 5 to 30 frames a second; wheel zooms, drag pans, double click centres the receiver there; **Zoom** makes the spectrum the demodulator's channel (625 kHz around its frequency, from its own I/Q, for a finer resolution; `{"op":"spectrum","zoom":true}`); **Peak waterfall** draws the waterfall from the peak instead of the mean (for short signals, such as wide HELL) |
 | Demodulator | click the spectrum to listen there: AM, NFM, WFM, USB, LSB, CW (a carrier on the frequency heard at 700 Hz; 200-2000 Hz wide, 500 usual), its bandwidth, audio at 31,250 Hz in the browser |
 | GPS | on/off (kept), then position, time, fix, satellites as a sky plot and signal bars |
 | Bluetooth/Zigbee radio | on/off (kept), Identify (what firmware the EFR32 runs) |

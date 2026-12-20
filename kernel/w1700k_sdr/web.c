@@ -556,7 +556,8 @@ static struct dsp_cfg {
 	int demod_on, mode;
 	double hz, bandwidth;
 	unsigned gen;
-} dsp = { 4096, 15, 0, WEBDSP_NFM, 0, 0, 0 };
+	int zoom;	/* the spectrum is the demodulator's channel, 625 kHz around it, not the band */
+} dsp = { 4096, 15, 0, WEBDSP_NFM, 0, 0, 0, 0 };
 
 /* A thread's own time on a core, exactly (the scheduler's sum). /proc/stat is no measure of
  * these threads: it samples at the tick, and a thread that the tick itself wakes for a short
@@ -754,7 +755,7 @@ static void *spectrum_thread(void *arg)
 		pthread_mutex_lock(&state_lock);
 		at = live;
 		pthread_mutex_unlock(&state_lock);
-		if (!at.streaming || !wanted(K_SPECTRUM)) {
+		if (!at.streaming || !wanted(K_SPECTRUM) || want.zoom) {	/* zoomed: the demodulator's */
 			nap(0.1);
 			frame_start = now();
 			done = 0;
@@ -911,10 +912,18 @@ static void *mix_thread(void *arg)
 	return NULL;
 }
 
+#define ZOOM_FFT 4096U		/* the zoomed spectrum: 625 kHz in bins of 153 Hz */
+
 static void *demod_thread(void *arg)
 {
 	static float iq[2 * DEMOD_BLOCKS_MAX];
 	static int16_t audio[AUDIO_BLOCK + 64];
+	static float zbuf[2 * ZOOM_FFT];
+	static uint8_t zbytes[2 * ZOOM_FFT];
+	struct webdsp_spectrum zs;
+	struct spectrum_head zhead;
+	unsigned zfill = 0, zseq = 0, zready = 0;
+	double zcentre = 0, zframe = now();
 	struct webdsp_ddc ddc;
 	struct webdsp_demod dem;
 	struct audio_head head;
@@ -927,11 +936,13 @@ static void *demod_thread(void *arg)
 	pin_to(DEMOD_CPU);
 	memset(&ddc, 0, sizeof(ddc));
 	memset(&dem, 0, sizeof(dem));
+	zready = !webdsp_spectrum_init(&zs, ZOOM_FFT);
 	for (;;) {
 		struct dsp_cfg want;
 		struct live at;
 		uint64_t c, limit;
 		unsigned n, made;
+		int listen, zoom;
 
 		pthread_mutex_lock(&dsp_lock);
 		want = dsp;
@@ -939,7 +950,9 @@ static void *demod_thread(void *arg)
 		pthread_mutex_lock(&state_lock);
 		at = live;
 		pthread_mutex_unlock(&state_lock);
-		if (!at.streaming || !want.demod_on || !wanted(K_AUDIO)) {
+		listen = want.demod_on && wanted(K_AUDIO);
+		zoom = want.zoom && zready && wanted(K_SPECTRUM);
+		if (!at.streaming || (!listen && !zoom)) {
 			if (running) {
 				running = 0;
 				pthread_mutex_lock(&stats_lock);
@@ -974,6 +987,8 @@ static void *demod_thread(void *arg)
 			have = 1;
 			running = 1;
 			tuned = (double)at.lo_hz + offset;
+			zcentre = (double)at.lo_hz + grid;	/* the down-converter's own centre */
+			zfill = 0;
 			filled = 0;
 			next = 0;
 			/* the counts are this channel's, from here */
@@ -1027,7 +1042,23 @@ static void *demod_thread(void *arg)
 				continue;
 			for (blk = 0, made = 0; blk < WEBDSP_SLICE_SAMPLES / ddc.r; blk++)
 				made += (unsigned)webdsp_ddc_step(&ddc, mix.sums[n][blk], iq + 2 * made);
-			filled += webdsp_demod_push(&dem, iq, made, audio + filled);
+			if (zoom) {	/* the channel's 625 kHz, a transform every ZOOM_FFT samples */
+				unsigned k = 0;
+
+				while (k < made) {
+					unsigned take = made - k < ZOOM_FFT - zfill ? made - k : ZOOM_FFT - zfill;
+
+					memcpy(zbuf + 2 * zfill, iq + 2 * k, sizeof(float) * 2 * take);
+					zfill += take;
+					k += take;
+					if (zfill == ZOOM_FFT) {
+						webdsp_spectrum_add_iq(&zs, zbuf);
+						zfill = 0;
+					}
+				}
+			}
+			if (listen)
+				filled += webdsp_demod_push(&dem, iq, made, audio + filled);
 			slices++;
 			if (filled >= AUDIO_BLOCK) {
 				memset(&head, 0, sizeof(head));
@@ -1045,6 +1076,21 @@ static void *demod_thread(void *arg)
 			}
 		}
 		pthread_rwlock_unlock(&ring_lock);
+		if (zoom && now() - zframe >= 1.0 / want.fps) {
+			if (zs.blocks) {
+				memset(&zhead, 0, sizeof(zhead));
+				zhead.type = 1;
+				zhead.flags = 3;	/* 2: zoomed */
+				zhead.seq = zseq++;
+				zhead.center_hz = zcentre;
+				zhead.sample_rate = DDC_OUT_HZ;
+				zhead.bins = ZOOM_FFT;
+				zhead.blocks = (uint16_t)webdsp_spectrum_take(&zs, zbytes, zbytes + ZOOM_FFT);
+				zhead.db_floor = WEBDSP_DB_FLOOR;
+				broadcast(K_SPECTRUM, WH_WS_BINARY, &zhead, sizeof(zhead), zbytes, 2 * (size_t)ZOOM_FFT);
+			}
+			zframe = now();
+		}
 		if (now() - mark >= 1.0) {
 			double cpu = thread_cpu(), t = now(), helper;
 			uint64_t took = slices - mark_slices, lost = skipped - mark_skipped;
@@ -1325,8 +1371,8 @@ static void status_json(struct wr_text *t)
 	pthread_mutex_lock(&state_lock);
 	wr_put(t, "{\"radio\":%s", state_text);
 	pthread_mutex_unlock(&state_lock);
-	wr_put(t, ",\"spectrum\":{\"fft\":%u,\"fps\":%u},\"demod\":{\"on\":%s,\"mode\":\"%s\",\"hz\":%.1f,\"bandwidth\":%.0f,"
-	       "\"audio_hz\":%u}}", d.fft, d.fps, wr_tri(d.demod_on), webdsp_mode_name(d.mode), d.hz,
+	wr_put(t, ",\"spectrum\":{\"fft\":%u,\"fps\":%u,\"zoom\":%s,\"zoom_hz\":%u},\"demod\":{\"on\":%s,\"mode\":\"%s\",\"hz\":%.1f,\"bandwidth\":%.0f,"
+	       "\"audio_hz\":%u}}", d.fft, d.fps, wr_tri(d.zoom), DDC_OUT_HZ, wr_tri(d.demod_on), webdsp_mode_name(d.mode), d.hz,
 	       webdsp_mode_bandwidth(d.mode, d.bandwidth), WEBDSP_AUDIO_HZ);
 }
 
@@ -1360,6 +1406,8 @@ static void reply_ok(struct wr_text *t, const char *json, const char *extra)
 
 /* What needs no radio and no waiting: the page's own settings. 1 when the request was one. */
 static void tx_quick(const char *json, char *err, size_t len, const struct client *c);
+static int tx_hopping(void);
+static void tx_request_unkey(const char *why);
 
 static int quick_command(const char *json, const char *op, struct client *c, struct wr_text *t)
 {
@@ -1391,6 +1439,8 @@ static int quick_command(const char *json, const char *op, struct client *c, str
 			dsp.fft = (unsigned)v;
 		if (wh_json_number(json, "fps", &v) == 1 && v >= 1 && v <= 30)
 			dsp.fps = (unsigned)v;
+		if (wh_json_bool(json, "zoom", &flag) == 1)
+			dsp.zoom = flag;
 		pthread_mutex_unlock(&dsp_lock);
 		reply_ok(t, json, NULL);
 		return 1;
@@ -1418,6 +1468,13 @@ static int quick_command(const char *json, const char *op, struct client *c, str
 		pthread_mutex_unlock(&dsp_lock);
 		reply_ok(t, json, NULL);
 		return 1;
+	}
+	if (!strcmp(op, "tx") && wh_json_bool(json, "on", &flag) == 1 && !flag) {
+		if (tx_hopping()) {	/* the worker is busy hopping: stop it from here */
+			tx_request_unkey("the page unkeyed");
+			reply_ok(t, json, NULL);
+			return 1;
+		}
 	}
 	if (!strcmp(op, "txset") || !strcmp(op, "cw")) {
 		char err[160] = "";
@@ -1493,10 +1550,25 @@ static struct {
 	uint32_t unlock_was;		/* the guard's unlock word before keying, put back after */
 	int unlock_set;
 	double carrier_db, null_db;	/* full-scale carrier and what is left of the null, dBFS on the receiver */
+	int hopping;			/* a wide HELL runs (tx_hop): the transmitting band's synthesizer hops */
+	double hops_s, hop_lo, hop_hi;	/* its hops a second; the text's edges, Hz */
+	int hop_hold;			/* the hops are HOLD programs (1), or full tunes (0) */
+	int looping;			/* txloop: the player plays a test signal of its own, the feeder keeps off */
+	uint32_t hop_status;		/* the last HOLD program's failure, 0 none */
 } tx = { .lock = PTHREAD_MUTEX_INITIALIZER, .owner = -1, .chain = 1, .power_db = -10, .timeout_s = TX_TIMEOUT_S };
 
 static int worker_client = -1;
 static unsigned worker_gen;
+
+static int tx_hopping(void)
+{
+	int h;
+
+	pthread_mutex_lock(&tx.lock);
+	h = tx.hopping;
+	pthread_mutex_unlock(&tx.lock);
+	return h;
+}
 
 static int tx_io(const uint32_t (*w)[2], unsigned nw, uint32_t raddr, unsigned nr, uint32_t *out)
 {
@@ -1724,6 +1796,7 @@ static void tx_unkey(const char *why)
 	pthread_mutex_lock(&tx.lock);
 	was = tx.keyed;
 	tx.keyed = 0;
+	tx.looping = 0;
 	tx.checking = 0;
 	tx.owner = -1;
 	tx.unkey_posted = 0;
@@ -1771,7 +1844,12 @@ static void tx_settings_locked(const char *json, char *err, size_t len)
 		int mode = webtx_mode_of(text);
 
 		if (mode < 0) {
-			snprintf(err, len, "mode: cw, usb, lsb, am, fm, tone, twotone or iq");
+			snprintf(err, len, "mode: cw, usb, lsb, am, fm, tone, twotone, iq or hell");
+			return;
+		}
+		if (mode != tx.m.mode && tx.keyed && (mode == WEBTX_HELL || tx.m.mode == WEBTX_HELL)) {
+			/* the player runs HELL at another rate, set when it starts */
+			snprintf(err, len, "HELL and the other modes take a new keying: unkey first");
 			return;
 		}
 		if (mode != tx.m.mode) {
@@ -1812,6 +1890,30 @@ static void tx_settings_locked(const char *json, char *err, size_t len)
 				webtx_cw_stop(&tx.m);
 			else if (webtx_cw_text(&tx.m, cw, wpm, repeat))
 				snprintf(err, len, "the text is too long for the keyer");
+		}
+	}
+	{
+		/* HELL: its text and layout, taken while unkeyed (webtx_hell_start lays it out at keying) */
+		char text[WEBTX_HELL_TEXT_MAX + 1];
+		int got = wh_json(json, "hell_text", text, sizeof(text)) == 's';
+
+		if (got && !(tx.keyed && tx.m.mode == WEBTX_HELL))	/* while it goes out it stays */
+			snprintf(tx.m.hell_text, sizeof(tx.m.hell_text), "%s", text);
+		if (!tx.keyed) {
+			if (wh_json_number(json, "hell_rate", &v) == 1 && (v == 48000 || v == 96000))	/* 192k: the feeder falls behind */
+				tx.m.hell_rate = (unsigned)v;
+			if (wh_json_number(json, "hell_width", &v) == 1 && v >= 1000 && v <= 0.9 * tx.m.hell_rate)
+				tx.m.hell_width = v;
+			if (tx.m.hell_width > 0.9 * tx.m.hell_rate)	/* a narrower rate: the width follows */
+				tx.m.hell_width = 0.9 * tx.m.hell_rate;
+			if (wh_json_number(json, "hell_row_ms", &v) == 1 && v >= 5 && v <= 2000)
+				tx.m.hell_row_ms = v;
+			if (wh_json_number(json, "hell_chars", &v) == 1 && v >= 1 && v <= WEBTX_HELL_LINE_MAX)
+				tx.m.hell_chars = (unsigned)v;
+			if (wh_json_bool(json, "hell_repeat", &flag) == 1)
+				tx.m.hell_repeat = flag;
+			if (wh_json_bool(json, "hell_flip", &flag) == 1)
+				tx.m.hell_flip = flag;
 		}
 	}
 }
@@ -2085,6 +2187,15 @@ static int tx_command(const char *json, char *err, size_t len)
 		snprintf(err, len, "the last unkeying did not finish (the chain could not be put back); trying again");
 		return -1;
 	}
+	if (on == 1 && !tx_keyed() && tx.m.mode == WEBTX_HELL) {
+		pthread_mutex_lock(&tx.lock);
+		flag = webtx_hell_start(&tx.m);
+		pthread_mutex_unlock(&tx.lock);
+		if (flag) {
+			snprintf(err, len, "HELL: no text, or more than %u lines of it", WEBTX_HELL_LINES_MAX);
+			return -1;
+		}
+	}
 	if (tx_check(&tx.m, R.b[tx_keyed() ? tx.band : band].lo_hz, offset, err, len)) {
 		pthread_mutex_lock(&tx.lock);	/* what the request changed that moves the signal goes back */
 		if (tx.m.mode != was_mode) {
@@ -2157,12 +2268,360 @@ static int tx_command(const char *json, char *err, size_t len)
 		tx.checking = 0;
 		tx.verified = v;
 		webtx_flush(&tx.m);
+		if (tx.m.mode == WEBTX_HELL)
+			webtx_hell_start(&tx.m);	/* from its top, now that it goes out */
 		tx.keyed_at = tx.last_input = now();
 		pthread_mutex_unlock(&tx.lock);
 	}
 	say("tx: keyed band %d chain %d at %.6f MHz, %s, %.0f dB (PA %#x)", band, tx.chain,
 	    (R.b[band].lo_hz + offset) / 1e6, webtx_mode_names[tx.m.mode], tx.power_db, pa);
 	event("{\"event\":\"tx\",\"keyed\":true}");
+	return 0;
+}
+
+/*
+ * {"op":"txhop","band","center_hz","width_hz","text","chars","row_ms","dwell_us","fill","power","repeat"}: HELL across
+ * the receiver's whole band. One band's transmitter and receiver share a synthesizer, so a text
+ * wider than the player's few tens of kHz is drawn by another band's: the receiver stays on its
+ * band (an MT7977) and the other MT7977 transmits a carrier whose synthesizer hops from column to
+ * column of the text, each row of pixels for row_ms, the lit columns of a row visited in turn
+ * and again until the row's time is up; a row with none parks the synthesizer beyond what the
+ * receiver sees. Runs on the worker until the text is sent (repeat: until unkeyed); a stop comes
+ * through tx_request_unkey, which the loop watches. The carrier null is not calibrated here (the
+ * transmitting band is not the one received): what leaks of the LO is on the column anyway.
+ */
+/*
+ * {"op":"txloop","rate","subshift","words","samples","f1","a1",.."f4","a4"}: a test of the chain
+ * itself, while keyed (and checked) by "tx": the feeder stops, the ring gets the sum of up to four
+ * complex tones (f in Hz, rounded to whole cycles in `samples`; a the share of the peak) and the
+ * player plays it round and round (probe_page.h TXP_LOOP) at `rate`, 2^subshift steps a sample,
+ * into `words` TX LO-leakage words. Up to the player's 1 MHz a sub-step, with no host feeding it.
+ * Ends with the transmission (any unkey).
+ */
+static int tx_loop(const char *json, char *err, size_t len)
+{
+	static uint16_t ring[TXP_RING_SAMPLES];
+	uint32_t w[WR_IOCTL_WORDS][2];
+	double rate = 48000, v, f[4] = { 0 }, a[4] = { 0 }, peak = 0, re, im;
+	unsigned sub = 0, words = 1, samples = TXP_RING_SAMPLES, i, j, k, n;
+	int keyed, playing, band, chain, ok = 0;
+	char key[4];
+
+	if (wh_json_number(json, "rate", &v) == 1)
+		rate = v;
+	if (wh_json_number(json, "subshift", &v) == 1)
+		sub = (unsigned)v;
+	if (wh_json_number(json, "words", &v) == 1)
+		words = (unsigned)v;
+	if (wh_json_number(json, "samples", &v) == 1)
+		samples = (unsigned)v;
+	for (i = 0; i < 4; i++) {
+		snprintf(key, sizeof(key), "f%u", i + 1);
+		if (wh_json_number(json, key, &v) == 1)
+			f[i] = v;
+		snprintf(key, sizeof(key), "a%u", i + 1);
+		if (wh_json_number(json, key, &v) == 1 && v >= 0 && v <= 1)
+			a[i] = v;
+	}
+	if (!(rate >= 1000 && rate <= 1e6) || sub > 4 || TX_CORE_HZ / rate < (720U << sub) || words < 1 || words > 8 ||
+	    samples < 2 || samples > TXP_RING_SAMPLES) {
+		snprintf(err, len, "rate 1 k..1 MHz with rate << subshift <= 1 MHz, words 1..8, samples 2..%u", TXP_RING_SAMPLES);
+		return -1;
+	}
+	pthread_mutex_lock(&tx.lock);
+	keyed = tx.keyed && !tx.unkey_posted && !tx.checking && !tx.hopping;
+	band = tx.band;
+	chain = tx.chain;
+	if (keyed)
+		tx.looping = 1;
+	pthread_mutex_unlock(&tx.lock);
+	if (!keyed) {
+		snprintf(err, len, "key the transmitter first (op tx, mode tone), and wait for its check");
+		return -1;
+	}
+	for (i = 0; i < 100; i++) {	/* the feeder stops its player */
+		pthread_mutex_lock(&tx.lock);
+		playing = tx.playing;
+		pthread_mutex_unlock(&tx.lock);
+		if (!playing)
+			break;
+		nap(0.005);
+	}
+	for (n = 0; n < samples; n++) {
+		re = im = 0;
+		for (j = 0; j < 4; j++) {
+			double ph = 2 * WEBDSP_PI * llround(f[j] * samples / rate) * n / samples;
+
+			re += a[j] * cos(ph);
+			im += a[j] * sin(ph);
+		}
+		v = sqrt(re * re + im * im);
+		peak = v > peak ? v : peak;
+		ring[n] = 0;
+	}
+	for (n = 0; n < samples && peak > 0; n++) {
+		re = im = 0;
+		for (j = 0; j < 4; j++) {
+			double ph = 2 * WEBDSP_PI * llround(f[j] * samples / rate) * n / samples;
+
+			re += a[j] * cos(ph);
+			im += a[j] * sin(ph);
+		}
+		ring[n] = (uint16_t)((uint8_t)(int8_t)lrint(re * 120 / peak) | (uint16_t)(uint8_t)(int8_t)lrint(im * 120 / peak) << 8);
+	}
+	w[0][0] = TXP_CTL;
+	w[0][1] = 0;
+	if (tx_io((const uint32_t (*)[2])w, 1, 0, 0, NULL))
+		goto out;
+	for (n = 0; n < (samples + 1) / 2; ) {
+		for (k = 0; k < WR_IOCTL_WORDS && n < (samples + 1) / 2; k++, n++) {
+			w[k][0] = TXP_RING + 4 * n;
+			w[k][1] = (uint32_t)ring[2 * n] | (2 * n + 1 < samples ? (uint32_t)ring[2 * n + 1] << 16 : 0);
+		}
+		if (tx_io((const uint32_t (*)[2])w, k, 0, 0, NULL))
+			goto out;
+	}
+	{
+		uint32_t setup[][2] = {
+			{ TXP_RD, 0 }, { TXP_WR, 0 }, { TXP_PERIOD, (uint32_t)lrint(TX_CORE_HZ / rate) },
+			{ TXP_ADDR_I, webtx_rfintf(band, chain, 0x660) }, { TXP_ADDR_Q, webtx_rfintf(band, chain, 0x680) },
+			{ TXP_WORDS, words }, { TXP_SUBSHIFT, sub }, { TXP_UNDERRUNS, 0 }, { TXP_LATE, 0 },
+			{ TXP_ZERO, 0 }, { TXP_LOOP, samples }, { TXP_CTL, TXP_RUN_MAGIC },
+		};
+
+		pthread_mutex_lock(&tx.lock);
+		setup[9][1] = (uint32_t)(uint8_t)(int8_t)tx.m.zero_i | (uint32_t)(uint8_t)(int8_t)tx.m.zero_q << 8;
+		/* under the lock: an unkey cannot slip in and be overtaken by this start */
+		if (tx.keyed && !tx.unkey_posted && !tx_io((const uint32_t (*)[2])setup, sizeof(setup) / sizeof(setup[0]), 0, 0, NULL))
+			ok = 1;
+		pthread_mutex_unlock(&tx.lock);
+	}
+	say("tx: loop of %u samples at %.0f Hz, subshift %u, %u words", samples, rate, sub, words);
+out:
+	if (!ok) {
+		snprintf(err, len, "the player could not be set up");
+		return -1;
+	}
+	return 0;
+}
+
+#define WR_RF_HOLD 8			/* probe_page.h RF_HOLD: the synthesizer's words alone, no lock */
+#define WR_C_DELAY 4			/* probe_page.h CTL_OP_DELAY: arg (bits 12..31) microseconds */
+#define WR_RF_HOLD_REACH_HZ 16e6	/* how far from its lock (MT7977; RF_HOLD_REACH_MHZ) */
+
+static int tx_hop(const char *json, char *err, size_t len)
+{
+	static struct webtx hl;
+	char text[WEBTX_HELL_TEXT_MAX + 1] = "";
+	double centre, width = 20e6, row_ms = 1000, power = 0, v, df, mid, t0, row_end, hops = 0, fillw = 0.8;
+	int band = -1, repeat = 0, flag, stopped = 0, rx = R.band;
+	unsigned chars = 8, pa, n, x, k, fill = 8, np, dwell_us = 0;
+	int i, dir, holding, locked_centre;
+	static int64_t pos[WEBTX_HELL_COLS_MAX * 16];
+	int64_t was_lo, park;
+	uint8_t row[WEBTX_HELL_COLS_MAX];
+
+	if (wr_require_loaded(&R)) {
+		snprintf(err, len, "%s", R.err);
+		return -1;
+	}
+	if (tx_keyed()) {
+		snprintf(err, len, "the transmitter is in use");
+		return -1;
+	}
+	centre = (double)R.b[rx].lo_hz;
+	wh_json_number(json, "band", &v) == 1 ? (band = (int)v) : (band = rx == 1 ? 2 : 1);
+	wh_json_number(json, "center_hz", &centre);
+	if (wh_json_number(json, "width_hz", &v) == 1)
+		width = v;
+	if (wh_json_number(json, "row_ms", &v) == 1)
+		row_ms = v;
+	if (wh_json_number(json, "chars", &v) == 1 && v >= 1 && v <= WEBTX_HELL_LINE_MAX)
+		chars = (unsigned)v;
+	if (wh_json_number(json, "power", &v) == 1 && v <= 0 && v >= WEBTX_POWER_MIN_DB)
+		power = v;
+	if (wh_json_number(json, "dwell_us", &v) == 1 && v >= 0 && v <= 20000)
+		dwell_us = (unsigned)v;	/* between two hops in the WM's program (0: as fast as it runs them) */
+	if (wh_json_number(json, "fill", &v) == 1 && v >= 1 && v <= 16)
+		fill = (unsigned)v;	/* frequencies a column: its stroke that much wider than one carrier */
+	if (wh_json_bool(json, "repeat", &flag) == 1)
+		repeat = flag;
+	wh_json(json, "text", text, sizeof(text));
+	if (rx < 1 || band < 1 || band > 2 || band == rx) {
+		snprintf(err, len, "a wide HELL needs the receiver on 5 or 6 GHz (an MT7977) and the other of them "
+			 "transmitting: band 1 or 2, not the receiver's");
+		return -1;
+	}
+	if (!(width >= 100e3 && width <= 400e6) || !(row_ms >= 20 && row_ms <= 5000)) {
+		snprintf(err, len, "width_hz 100 kHz..400 MHz, row_ms 20..5000");
+		return -1;
+	}
+	if (centre - width / 2 < wr_lo_range[band][0] || centre + width / 2 > wr_lo_range[band][1]) {
+		snprintf(err, len, "the text (%.3f-%.3f MHz) is outside band %d's synthesizer (%.0f-%.0f MHz)",
+			 (centre - width / 2) / 1e6, (centre + width / 2) / 1e6, band, wr_lo_range[band][0] / 1e6,
+			 wr_lo_range[band][1] / 1e6);
+		return -1;
+	}
+	/* where it parks: past the receiver's band, on the side with room */
+	park = (int64_t)(R.b[rx].lo_hz + R.b[rx].sample_rate * 0.6 + 2e6);
+	if (park > wr_lo_range[band][1])
+		park = (int64_t)(R.b[rx].lo_hz - R.b[rx].sample_rate * 0.6 - 2e6);
+	{
+		double a = centre - width / 2 - 1e6, b = centre + width / 2 + 1e6;
+		char ranges[400];
+
+		a = park < a ? (double)park - 1e6 : a;
+		b = park > b ? (double)park + 1e6 : b;
+		if (webtx_allowed(WEBTX_RULES, a, b, ranges, sizeof(ranges))) {
+			snprintf(err, len, "%.6f-%.6f MHz (the text and where it parks) is outside the ranges "
+				 WEBTX_RULES " allows: %s", a / 1e6, b / 1e6, ranges[0] ? ranges : "none");
+			return -1;
+		}
+	}
+	webtx_init(&hl);
+	hl.mode = WEBTX_HELL;
+	snprintf(hl.hell_text, sizeof(hl.hell_text), "%s", text);
+	hl.hell_chars = chars;
+	hl.hell_row_ms = row_ms;
+	if (webtx_hell_start(&hl)) {
+		snprintf(err, len, "HELL: no text, or more than %u lines of it", WEBTX_HELL_LINES_MAX);
+		return -1;
+	}
+	df = width / hl.hell_ncols;
+	mid = (hl.hell_ncols - 1) / 2.0;
+	was_lo = R.b[band].lo_hz;
+	/* key the band: a carrier (a constant on the DAC) */
+	pthread_mutex_lock(&tx.lock);
+	pa = tx_power_locked(band, power);
+	webtx_flush(&tx.m);
+	tx.m.mode = WEBTX_TONE;
+	tx.m.tone_hz = 0;
+	tx.m.offset_hz = 0;
+	tx.m.zero_i = tx.m.zero_q = 0;
+	tx.m.forced = 0;
+	tx.band = band;
+	tx.pa = pa;
+	pthread_mutex_unlock(&tx.lock);
+	if (wr_rf_tune(&R, band, wr_hw_hz(&R, park), NULL) < 0 || tx_key(band, tx.chain, pa, err, len)) {
+		tx_restore();
+		wr_rf_tune(&R, band, wr_hw_hz(&R, was_lo), NULL);
+		if (!err[0])
+			snprintf(err, len, "band %d's synthesizer did not answer", band);
+		return -1;
+	}
+	pthread_mutex_lock(&tx.lock);
+	tx.keyed = 1;
+	tx.checking = 0;
+	tx.verified = 0;
+	tx.playing = 0;
+	tx.unkey_posted = 0;
+	tx.owner = worker_client;
+	tx.owner_gen = worker_gen;
+	tx.why[0] = 0;
+	tx.hopping = 1;
+	tx.hops_s = 0;
+	tx.hop_status = 0;
+	tx.hop_lo = centre - width / 2;
+	tx.hop_hi = centre + width / 2;
+	tx.keyed_at = tx.last_input = now();
+	tx.m.hell_rows_total = hl.hell_rows_total;
+	tx.m.hell_row_ms = row_ms;
+	tx.m.hell_chars = chars;
+	tx.m.hell_width = width;
+	tx.m.hell_ncols = hl.hell_ncols;
+	tx.m.hell_rows_sent = 0;
+	tx.m.hell_done = 0;
+	pthread_mutex_unlock(&tx.lock);
+	say("tx: wide HELL on band %d, %.3f MHz +- %.3f MHz, %u columns, %u rows", band, centre / 1e6, width / 2e6,
+	    hl.hell_ncols, hl.hell_rows_total);
+	event("{\"event\":\"tx\",\"keyed\":true}");
+	t0 = now();
+	/* the hops move the synthesizer's words alone (HOLD: no new lock, a few MHz settle at once)
+	 * while the text is within HOLD's reach of a lock on its centre; a full tune otherwise */
+	holding = width / 2 + df < WR_RF_HOLD_REACH_HZ;
+	locked_centre = 0;
+	for (n = 0; !stopped; n++) {
+		if (n == hl.hell_rows_total) {
+			if (!repeat)
+				break;
+			n = 0;
+		}
+		webtx_hell_row(&hl, n, row);
+		/* the row's frequencies: fill a lit column, left to right */
+		for (x = 0, np = 0; x < hl.hell_ncols; x++)
+			for (k = 0; row[x] && k < fill; k++)
+				pos[np++] = (int64_t)llround(centre + (x - mid) * df +
+							     (fill > 1 ? ((double)k / (fill - 1) - 0.5) * fillw * df : 0));
+		row_end = now() + row_ms / 1000;
+		if (!np) {
+			wr_rf_tune(&R, band, wr_hw_hz(&R, park), NULL);
+			locked_centre = 0;
+		} else if (holding && !locked_centre) {
+			wr_rf_tune(&R, band, wr_hw_hz(&R, (int64_t)llround(centre)), NULL);
+			locked_centre = 1;
+		}
+		for (dir = 1, i = 0; !stopped && now() < row_end; ) {
+			if (np && holding) {
+				/* a program of HOLDs back to back (dwell_us apart): the WM runs them without
+				 * waiting on the host, the loop gliding over the row's lit columns */
+				static uint32_t prog[WR_CTL_MAX][4];
+				uint32_t res, status;
+				unsigned m = 0;
+
+				while (m + (dwell_us ? 2 : 1) <= WR_CTL_MAX) {
+					int64_t hz = wr_hw_hz(&R, pos[i]);
+
+					prog[m][0] = WR_C_RF;
+					prog[m][1] = WR_RF_HOLD | (uint32_t)band << 8;
+					prog[m][2] = (uint32_t)hz;
+					prog[m][3] = (uint32_t)((uint64_t)hz >> 32);
+					m++;
+					if (dwell_us) {
+						prog[m][0] = WR_C_DELAY | (uint32_t)dwell_us << 12;
+						prog[m][1] = prog[m][2] = prog[m][3] = 0;
+						m++;
+					}
+					if (np > 1 && (i + dir < 0 || i + dir >= (int)np))
+						dir = -dir;
+					i = np > 1 ? i + dir : 0;
+					hops++;
+				}
+				status = 0;
+				if (wr_program(&R, (const uint32_t (*)[4])prog, m, &res, 1, &status, 2.0) || status) {
+					holding = 0;	/* refused: full tunes from here */
+					pthread_mutex_lock(&tx.lock);
+					tx.hop_status = status ? status : 0xffffffffU;
+					pthread_mutex_unlock(&tx.lock);
+					say("tx: wide HELL: the HOLD program failed (status %#x): tuning instead", status);
+				}
+			} else if (np) {
+				int64_t hz = wr_hw_hz(&R, pos[i]);
+
+				wr_rf_tune(&R, band, hz, NULL);
+				locked_centre = 0;
+				hops++;
+				if (np > 1 && (i + dir < 0 || i + dir >= (int)np))
+					dir = -dir;
+				i = np > 1 ? i + dir : 0;
+			} else
+				nap(0.01);
+			pthread_mutex_lock(&tx.lock);
+			stopped = !tx.keyed || tx.unkey_posted;
+			pthread_mutex_unlock(&tx.lock);
+		}
+		pthread_mutex_lock(&tx.lock);
+		tx.m.hell_rows_sent = n + 1;
+		tx.hop_hold = holding;
+		tx.hops_s = hops / (now() - t0);
+		pthread_mutex_unlock(&tx.lock);
+	}
+	wr_rf_tune(&R, band, wr_hw_hz(&R, park), NULL);
+	pthread_mutex_lock(&tx.lock);
+	tx.hopping = 0;
+	pthread_mutex_unlock(&tx.lock);
+	tx_unkey(stopped ? "the page unkeyed" : "the HELL text was sent");
+	wr_rf_tune(&R, band, wr_hw_hz(&R, was_lo), NULL);	/* the band's LO as it was */
+	say("tx: wide HELL done, %.0f hops a second", hops / (now() - t0));
 	return 0;
 }
 
@@ -2242,15 +2701,16 @@ static void *tx_thread(void *arg)
 {
 	static uint16_t buf[TXP_RING_SAMPLES];
 	static uint32_t w[WR_IOCTL_WORDS][2];
+	static unsigned rate = TX_RATE;
 
 	(void)arg;
 	for (;;) {
-		uint32_t st[TXP_WORDS_READ], fill, want, i;
+		uint32_t st[TXP_WORDS_READ], fill, want, i, target;
 		int keyed, playing, chain, band;
 		const char *stop = NULL;
 		double t;
 
-		nap(0.004);
+		nap(rate > 2 * TX_RATE ? 0.001 : 0.004);	/* a fast player's ring holds less time */
 		pthread_mutex_lock(&tx.lock);
 		if (tx.restore_due && !tx.keyed && now() > tx.restore_at) {
 			tx.restore_at = now() + 2;
@@ -2258,7 +2718,7 @@ static void *tx_thread(void *arg)
 			tx_restore();
 			continue;
 		}
-		keyed = tx.keyed && !tx.unkey_posted;
+		keyed = tx.keyed && !tx.unkey_posted && !tx.looping;
 		playing = tx.playing;
 		chain = tx.chain;
 		band = tx.band;
@@ -2271,6 +2731,8 @@ static void *tx_thread(void *arg)
 			stop = "no audio came from the page";
 		else if (keyed && tx.m.mode == WEBTX_IQ && t - tx.last_input > TX_NO_INPUT_S)
 			stop = "no I/Q came from the page";
+		else if (keyed && tx.m.mode == WEBTX_HELL && tx.m.hell_done)
+			stop = "the HELL text was sent";
 		pthread_mutex_unlock(&tx.lock);
 		if (stop) {
 			tx_request_unkey(stop);
@@ -2289,14 +2751,17 @@ static void *tx_thread(void *arg)
 		}
 		if (!playing) {
 			uint32_t setup[][2] = {
-				{ TXP_CTL, 0 }, { TXP_RD, 0 }, { TXP_WR, 0 }, { TXP_PERIOD, TX_CORE_HZ / TX_RATE },
+				{ TXP_CTL, 0 }, { TXP_RD, 0 }, { TXP_WR, 0 }, { TXP_PERIOD, 0 },
 				{ TXP_ADDR_I, webtx_rfintf(band, chain, 0x660) }, { TXP_ADDR_Q, webtx_rfintf(band, chain, 0x680) },
-				{ TXP_WORDS, 8 }, { TXP_SUBSHIFT, TX_SUBSHIFT }, { TXP_UNDERRUNS, 0 }, { TXP_LATE, 0 },
-				{ TXP_ZERO, 0 },
+				{ TXP_WORDS, 8 }, { TXP_SUBSHIFT, 0 }, { TXP_UNDERRUNS, 0 }, { TXP_LATE, 0 },
+				{ TXP_ZERO, 0 }, { TXP_LOOP, 0 },
 			};
 
 			pthread_mutex_lock(&tx.lock);
 			setup[10][1] = (uint32_t)(uint8_t)(int8_t)tx.m.zero_i | (uint32_t)(uint8_t)(int8_t)tx.m.zero_q << 8;
+			rate = webtx_rate(&tx.m);	/* the mode's rate (HELL's own), kept for this playing */
+			setup[3][1] = TX_CORE_HZ / rate;
+			setup[7][1] = webtx_subshift(&tx.m);
 			pthread_mutex_unlock(&tx.lock);
 			if (tx_io((const uint32_t (*)[2])setup, sizeof(setup) / sizeof(setup[0]), 0, 0, NULL))
 				continue;
@@ -2318,7 +2783,11 @@ static void *tx_thread(void *arg)
 		fill = tx.wr - st[5];
 		if (fill > TXP_RING_SAMPLES)
 			fill = TXP_RING_SAMPLES;
-		want = fill < TX_TARGET ? (TX_TARGET - fill) & ~1U : 0;
+		/* TX_TARGET is 40 ms at TX_RATE; a faster player keeps as much time ahead as the ring holds */
+		target = (uint32_t)((uint64_t)TX_TARGET * rate / TX_RATE);
+		if (target > TXP_RING_SAMPLES - 256)
+			target = TXP_RING_SAMPLES - 256;
+		want = fill < target ? (target - fill) & ~1U : 0;
 		if (!want)
 			continue;
 		pthread_mutex_lock(&tx.lock);
@@ -2380,7 +2849,12 @@ static void tx_json(struct wr_text *t)
 	       tx.m.dither ? "true" : "false", tx.m.a_ratio ? (tx.m.a_ratio - 1) * 1e6 : 0.0, tx.m.iq_gain_db, tx.m.iq_phase_deg,
 	       tx.restore_due ? "true" : "false");
 	wr_put_string(t, tx.why);
-	wr_put(t, "}");
+	wr_put(t, ",\"hell\":{\"rate\":%u,\"width\":%.0f,\"row_ms\":%.0f,\"chars\":%u,\"rows\":%u,\"sent\":%u,"
+	       "\"left_s\":%.1f,\"col_hz\":%.1f,\"hopping\":%s,\"hops_s\":%.0f,\"lo\":%.0f,\"hi\":%.0f,\"hold\":%d,\"hold_status\":%u}}", tx.m.hell_rate, tx.m.hell_width, tx.m.hell_row_ms, tx.m.hell_chars,
+	       tx.m.hell_rows_total, tx.m.hell_rows_sent,
+	       (tx.m.mode == WEBTX_HELL || tx.hopping) && tx.keyed && !tx.m.hell_done
+	       ? (tx.m.hell_rows_total + 1.0 - tx.m.hell_rows_sent) * tx.m.hell_row_ms / 1000 : 0.0,
+	       tx.m.hell_ncols ? tx.m.hell_width / tx.m.hell_ncols : 0.0, tx.hopping ? "true" : "false", tx.hops_s, tx.hop_lo, tx.hop_hi, tx.hop_hold, tx.hop_status);
 	tx.m.peak = 0;
 	tx.m.audio_peak = 0;
 	pthread_mutex_unlock(&tx.lock);
@@ -2404,6 +2878,20 @@ static void worker_command(const char *json, struct wr_text *t)
 		tx_unkey("the radio was retuned or reloaded");
 	if (!strcmp(op, "tx")) {
 		if (tx_command(json, err, sizeof(err)))
+			reply_error(t, json, err);
+		else
+			reply_ok(t, json, NULL);
+		return;
+	}
+	if (!strcmp(op, "txloop")) {
+		if (tx_loop(json, err, sizeof(err)))
+			reply_error(t, json, err);
+		else
+			reply_ok(t, json, NULL);
+		return;
+	}
+	if (!strcmp(op, "txhop")) {
+		if (tx_hop(json, err, sizeof(err)))
 			reply_error(t, json, err);
 		else
 			reply_ok(t, json, NULL);

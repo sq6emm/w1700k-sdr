@@ -12,6 +12,10 @@
  *   webtx_check allowed FILE LOW HIGH   0, 1 or -1
  *   webtx_check span MODE OFFSET [tone=F] [dev=F]   "LO HI", Hz from the LO
  *   webtx_check cwover               a text that fits, then one that does not: the first's runs kept
+ *   webtx_check hell TEXT RATE WIDTH ROW_MS CHARS [flip] [offset=HZ]
+ *       the whole HELL transmission as the player takes it, looked at as a waterfall would: for
+ *       every row sent, in the order sent, a line of '#' (a column's tone there) and '.' (none),
+ *       from the 8-bit samples; then "# samples N rate R peak P clipped C cols K"
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +136,69 @@ int main(int argc, char **argv)
 		}
 		webtx_span(&t, atof(argv[3]), &lo, &hi);
 		printf("%.0f %.0f\n", lo, hi);
+		return 0;
+	}
+	if (argc >= 7 && !strcmp(argv[1], "hell")) {
+		static uint16_t buf[4800];
+		static float si[4000000], sq[4000000];
+		unsigned n = 0, k, x, row, clipped = 0, peak = 0;
+		double offset = 0;
+
+		webtx_init(&t);
+		t.mode = WEBTX_HELL;
+		snprintf(t.hell_text, sizeof(t.hell_text), "%s", argv[2]);
+		t.hell_rate = (unsigned)atoi(argv[3]);
+		t.hell_width = atof(argv[4]);
+		t.hell_row_ms = atof(argv[5]);
+		t.hell_chars = (unsigned)atoi(argv[6]);
+		for (k = 7; k < (unsigned)argc; k++) {
+			if (!strcmp(argv[k], "flip"))
+				t.hell_flip = 1;
+			else if (!strncmp(argv[k], "offset=", 7))
+				offset = atof(argv[k] + 7);
+		}
+		t.offset_hz = offset;
+		if (webtx_hell_start(&t))
+			return printf("# no layout\n"), 1;
+		while (!t.hell_done && n + 4800 <= 4000000) {
+			webtx_generate(&t, buf, 4800);
+			for (k = 0; k < 4800; k++) {
+				int8_t vi = (int8_t)(buf[k] & 0xff), vq = (int8_t)(buf[k] >> 8);
+
+				si[n + k] = vi;
+				sq[n + k] = vq;
+				if (vi == 127 || vi == -128 || vq == 127 || vq == -128)
+					clipped++;
+				if ((unsigned)abs(vi) > peak)
+					peak = (unsigned)abs(vi);
+				if ((unsigned)abs(vq) > peak)
+					peak = (unsigned)abs(vq);
+			}
+			n += 4800;
+		}
+		for (row = 0; row < t.hell_rows_total; row++) {
+			/* each column's tone over the row, past its leading edge */
+			unsigned a = row * t.hell_row_len + t.hell_edge, b = (row + 1) * t.hell_row_len;
+			double mag[WEBTX_HELL_COLS_MAX], most = 0, mid = (t.hell_ncols - 1) / 2.0;
+
+			for (x = 0; x < t.hell_ncols; x++) {
+				double f = offset + (x - mid) * t.hell_width / t.hell_ncols, re = 0, im = 0;
+
+				for (k = a; k < b; k++) {
+					double ph = -2 * WEBDSP_PI * f * k / t.hell_rate;
+
+					re += si[k] * cos(ph) - sq[k] * sin(ph);
+					im += si[k] * sin(ph) + sq[k] * cos(ph);
+				}
+				mag[x] = sqrt(re * re + im * im) / (b - a);
+				if (mag[x] > most)
+					most = mag[x];
+			}
+			for (x = 0; x < t.hell_ncols; x++)
+				putchar(most > 0.5 && mag[x] > 0.5 * most ? '#' : '.');
+			putchar('\n');
+		}
+		printf("# samples %u rate %u peak %u clipped %u cols %u\n", n, t.hell_rate, peak, clipped, t.hell_ncols);
 		return 0;
 	}
 	if (argc == 2 && !strcmp(argv[1], "cwover")) {

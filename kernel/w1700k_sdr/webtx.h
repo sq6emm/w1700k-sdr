@@ -43,6 +43,7 @@
 #define TXP_LATE (TXP_BASE + 0x28)
 #define TXP_WORDS (TXP_BASE + 0x2c)
 #define TXP_WORDS_READ 12U
+#define TXP_LOOP (TXP_BASE + 0x30)
 #define TXP_RING 0x0090b900U
 #define TXP_RING_SAMPLES 2944U
 #define TXP_UNLOCK 0x0090f39cU		/* MT7996_PROBE_OWN_WM_UNLOCK */
@@ -170,8 +171,9 @@ static inline unsigned webtx_power_split(int band, double db, double *digital)
 
 /* ---- the modulators ---- */
 
-enum { WEBTX_CW, WEBTX_USB, WEBTX_LSB, WEBTX_AM, WEBTX_FM, WEBTX_TONE, WEBTX_TWOTONE, WEBTX_IQ, WEBTX_MODES };
-static const char *const webtx_mode_names[WEBTX_MODES] = { "cw", "usb", "lsb", "am", "fm", "tone", "twotone", "iq" };
+enum { WEBTX_CW, WEBTX_USB, WEBTX_LSB, WEBTX_AM, WEBTX_FM, WEBTX_TONE, WEBTX_TWOTONE, WEBTX_IQ, WEBTX_HELL, WEBTX_MODES };
+static const char *const webtx_mode_names[WEBTX_MODES] = { "cw", "usb", "lsb", "am", "fm", "tone", "twotone", "iq",
+							   "hell" };
 
 static inline int webtx_mode_of(const char *name)
 {
@@ -197,6 +199,15 @@ static inline int webtx_wants_audio(int mode)
 #define WEBTX_FIFO_MAX_MS 500.0
 #define WEBTX_SLACK_MS 40.0
 
+/* HELL (webtx_hell_*): text drawn on a waterfall. Each column of the text's pixels is a tone,
+ * the columns side by side across the width (I/Q: both sides of the signal's centre), each row of
+ * pixels a slice of time; on a waterfall that scrolls down the text stands upright. */
+#define WEBTX_HELL_TEXT_MAX 256U
+#define WEBTX_HELL_LINE_MAX 32U				/* characters a line */
+#define WEBTX_HELL_COLS_MAX (6U * WEBTX_HELL_LINE_MAX)	/* 5 columns a glyph and 1 between */
+#define WEBTX_HELL_ROWS 9U				/* 7 a glyph and 2 between the lines */
+#define WEBTX_HELL_LINES_MAX 32U
+
 struct webtx {
 	/* what the page set */
 	int mode;
@@ -216,6 +227,18 @@ struct webtx {
 	unsigned cw_n, cw_pos;
 	int32_t cw_left;
 	int cw_repeat;
+	/* HELL: the text, its layout and the place in it (webtx_hell_start) */
+	char hell_text[WEBTX_HELL_TEXT_MAX + 1];
+	double hell_width, hell_row_ms;
+	unsigned hell_chars, hell_rate;
+	int hell_repeat, hell_flip, hell_done;
+	unsigned hell_ncols, hell_nlines, hell_rows_total, hell_rows_sent;
+	char hell_lines[WEBTX_HELL_LINES_MAX][WEBTX_HELL_LINE_MAX + 1];
+	uint32_t hell_pos, hell_row_len, hell_edge;
+	uint8_t hell_cur[WEBTX_HELL_COLS_MAX], hell_prev[WEBTX_HELL_COLS_MAX];
+	float hell_or[WEBTX_HELL_COLS_MAX], hell_oi[WEBTX_HELL_COLS_MAX];	/* each column's tone, now */
+	float hell_sr[WEBTX_HELL_COLS_MAX], hell_si[WEBTX_HELL_COLS_MAX];	/* its step a sample */
+	float hell_g[WEBTX_HELL_COLS_MAX];	/* its amplitude, the player's roll-off made up */
 	/* the page's input */
 	float audio[WEBTX_AUDIO_FIFO];
 	uint32_t a_wr, a_rd;
@@ -269,6 +292,24 @@ static inline void webtx_init(struct webtx *t)
 	for (i = 0; i < WEBTX_UP_TAPS; i++)
 		t->up[i] *= (float)TX_UP;
 	t->iq_ai = t->iq_aq = t->iq_c = 1;	/* no I/Q correction (webtx_set_iq) */
+	t->hell_width = 40000;
+	t->hell_row_ms = 120;
+	t->hell_chars = 12;
+	t->hell_rate = 96000;
+}
+
+/* The player's rate for a mode, and its interpolation steps (2^n a sample): the wide modes at
+ * hell_rate, the rest at TX_RATE; always 192k steps a second, the firmware's load of today. */
+static inline unsigned webtx_rate(const struct webtx *t)
+{
+	return t->mode == WEBTX_HELL ? t->hell_rate : TX_RATE;
+}
+
+static inline unsigned webtx_subshift(const struct webtx *t)
+{
+	unsigned r = webtx_rate(t);
+
+	return r >= 192000 ? 0 : r >= 96000 ? 1 : TX_SUBSHIFT;
 }
 
 /* The page's audio, 16-bit mono at TX_AUDIO_RATE. */
@@ -543,10 +584,195 @@ static inline void webtx_cw_tick(struct webtx *t)
 	}
 }
 
-/* n samples at TX_RATE into out (I in the low byte, Q in the high), as the player takes them. */
+/* ---- HELL ---- */
+
+/* 5x7 glyphs, ' ' to 'Z', a byte a column (left first), bit 0 the top row. */
+static const uint8_t webtx_font[59][5] = {
+	{ 0x00, 0x00, 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0x5f, 0x00, 0x00 }, { 0x00, 0x07, 0x00, 0x07, 0x00 },
+	{ 0x14, 0x7f, 0x14, 0x7f, 0x14 }, { 0x24, 0x2a, 0x7f, 0x2a, 0x12 }, { 0x23, 0x13, 0x08, 0x64, 0x62 },
+	{ 0x36, 0x49, 0x55, 0x22, 0x50 }, { 0x00, 0x05, 0x03, 0x00, 0x00 }, { 0x00, 0x1c, 0x22, 0x41, 0x00 },
+	{ 0x00, 0x41, 0x22, 0x1c, 0x00 }, { 0x08, 0x2a, 0x1c, 0x2a, 0x08 }, { 0x08, 0x08, 0x3e, 0x08, 0x08 },
+	{ 0x00, 0x50, 0x30, 0x00, 0x00 }, { 0x08, 0x08, 0x08, 0x08, 0x08 }, { 0x00, 0x60, 0x60, 0x00, 0x00 },
+	{ 0x20, 0x10, 0x08, 0x04, 0x02 }, { 0x3e, 0x51, 0x49, 0x45, 0x3e }, { 0x00, 0x42, 0x7f, 0x40, 0x00 },
+	{ 0x42, 0x61, 0x51, 0x49, 0x46 }, { 0x21, 0x41, 0x45, 0x4b, 0x31 }, { 0x18, 0x14, 0x12, 0x7f, 0x10 },
+	{ 0x27, 0x45, 0x45, 0x45, 0x39 }, { 0x3c, 0x4a, 0x49, 0x49, 0x30 }, { 0x01, 0x71, 0x09, 0x05, 0x03 },
+	{ 0x36, 0x49, 0x49, 0x49, 0x36 }, { 0x06, 0x49, 0x49, 0x29, 0x1e }, { 0x00, 0x36, 0x36, 0x00, 0x00 },
+	{ 0x00, 0x56, 0x36, 0x00, 0x00 }, { 0x08, 0x14, 0x22, 0x41, 0x00 }, { 0x14, 0x14, 0x14, 0x14, 0x14 },
+	{ 0x00, 0x41, 0x22, 0x14, 0x08 }, { 0x02, 0x01, 0x51, 0x09, 0x06 }, { 0x32, 0x49, 0x79, 0x41, 0x3e },
+	{ 0x7e, 0x11, 0x11, 0x11, 0x7e }, { 0x7f, 0x49, 0x49, 0x49, 0x36 }, { 0x3e, 0x41, 0x41, 0x41, 0x22 },
+	{ 0x7f, 0x41, 0x41, 0x22, 0x1c }, { 0x7f, 0x49, 0x49, 0x49, 0x41 }, { 0x7f, 0x09, 0x09, 0x01, 0x01 },
+	{ 0x3e, 0x41, 0x41, 0x51, 0x32 }, { 0x7f, 0x08, 0x08, 0x08, 0x7f }, { 0x00, 0x41, 0x7f, 0x41, 0x00 },
+	{ 0x20, 0x40, 0x41, 0x3f, 0x01 }, { 0x7f, 0x08, 0x14, 0x22, 0x41 }, { 0x7f, 0x40, 0x40, 0x40, 0x40 },
+	{ 0x7f, 0x02, 0x04, 0x02, 0x7f }, { 0x7f, 0x04, 0x08, 0x10, 0x7f }, { 0x3e, 0x41, 0x41, 0x41, 0x3e },
+	{ 0x7f, 0x09, 0x09, 0x09, 0x06 }, { 0x3e, 0x41, 0x51, 0x21, 0x5e }, { 0x7f, 0x09, 0x19, 0x29, 0x46 },
+	{ 0x46, 0x49, 0x49, 0x49, 0x31 }, { 0x01, 0x01, 0x7f, 0x01, 0x01 }, { 0x3f, 0x40, 0x40, 0x40, 0x3f },
+	{ 0x1f, 0x20, 0x40, 0x20, 0x1f }, { 0x7f, 0x20, 0x18, 0x20, 0x7f }, { 0x63, 0x14, 0x08, 0x14, 0x63 },
+	{ 0x03, 0x04, 0x78, 0x04, 0x03 }, { 0x61, 0x51, 0x49, 0x45, 0x43 },
+};
+
+/* Column c (0 left) of character ch: its 7 pixels, bit 0 the top; small letters as capitals,
+ * anything without a glyph as '?'. */
+static inline uint8_t webtx_glyph_column(char ch, unsigned c)
+{
+	int k = ch >= 'a' && ch <= 'z' ? ch - 32 : ch;
+
+	if (k < ' ' || k > 'Z')
+		k = '?';
+	return c < 5 ? webtx_font[k - ' '][c] : 0;
+}
+
+/* Pixel (row r, column x) of a line, its text centred in ncols columns: 1 lit. */
+static inline int webtx_hell_pixel(const char *line, unsigned ncols, unsigned r, unsigned x)
+{
+	unsigned n = (unsigned)strlen(line), used = n ? 6 * n - 1 : 0, left = (ncols - used) / 2, k;
+
+	if (r >= 7 || x < left || x >= left + used)
+		return 0;
+	k = (x - left) / 6;
+	return (webtx_glyph_column(line[k], (x - left) % 6) >> r) & 1;
+}
+
+/* The pixels of the n-th row sent: on a waterfall that scrolls down the first row sent ends
+ * lowest, so the last line goes first, its bottom row first (flip: the other way, for one that
+ * scrolls up). */
+static inline void webtx_hell_row(struct webtx *t, unsigned n, uint8_t *row)
+{
+	unsigned line = n / WEBTX_HELL_ROWS, r = n % WEBTX_HELL_ROWS, x;
+
+	if (!t->hell_flip) {
+		line = t->hell_nlines - 1 - line;
+		r = WEBTX_HELL_ROWS - 1 - r;
+	}
+	for (x = 0; x < t->hell_ncols; x++)
+		row[x] = (uint8_t)webtx_hell_pixel(t->hell_lines[line], t->hell_ncols, r, x);
+}
+
+/* Lay the text out (lines of hell_chars, broken at spaces where it can, '|' a line break) and
+ * start it from the top: 0, or -1 for one that does not fit. */
+static inline int webtx_hell_start(struct webtx *t)
+{
+	const char *p = t->hell_text;
+	unsigned rate = t->hell_rate, x, n, most = 1;
+	double df, mid;
+
+	t->hell_nlines = 0;
+	while (*p) {
+		unsigned len = 0, cut = 0;
+
+		while (*p == ' ')
+			p++;
+		if (!*p)
+			break;
+		while (p[len] && p[len] != '|' && len < t->hell_chars)
+			len++;
+		cut = len;
+		if (p[len] && p[len] != '|' && p[len] != ' ')	/* broken mid-word: back to a space */
+			for (n = len; n > 0; n--)
+				if (p[n - 1] == ' ') {
+					cut = n - 1;
+					break;
+				}
+		if (t->hell_nlines == WEBTX_HELL_LINES_MAX)
+			return -1;
+		memcpy(t->hell_lines[t->hell_nlines], p, cut);
+		t->hell_lines[t->hell_nlines][cut] = 0;
+		t->hell_nlines++;
+		p += cut ? cut : len;
+		if (*p == '|')
+			p++;
+	}
+	if (!t->hell_nlines)
+		return -1;
+	t->hell_ncols = 6 * t->hell_chars - 1;
+	t->hell_rows_total = t->hell_nlines * WEBTX_HELL_ROWS;
+	t->hell_rows_sent = 0;
+	t->hell_row_len = (uint32_t)lrint(t->hell_row_ms * rate / 1000);
+	t->hell_edge = t->hell_row_len / 6;		/* raised-cosine edges: a sixth of a row */
+	t->hell_pos = 0;
+	t->hell_done = 0;
+	memset(t->hell_prev, 0, sizeof(t->hell_prev));
+	webtx_hell_row(t, 0, t->hell_cur);
+	/* the most columns lit at once sets every tone's amplitude: no row overloads the DAC */
+	for (n = 0; n < t->hell_rows_total; n++) {
+		uint8_t row[WEBTX_HELL_COLS_MAX];
+		unsigned lit = 0;
+
+		webtx_hell_row(t, n, row);
+		for (x = 0; x < t->hell_ncols; x++)
+			lit += row[x];
+		if (lit > most)
+			most = lit;
+	}
+	df = t->hell_width / t->hell_ncols;
+	mid = (t->hell_ncols - 1) / 2.0;
+	for (x = 0; x < t->hell_ncols; x++) {
+		double f = (x - mid) * df, w = 2 * WEBDSP_PI * f / rate, ph = WEBDSP_PI * x * x / t->hell_ncols;
+		double u = WEBDSP_PI * f / rate, sinc = fabs(u) < 1e-9 ? 1 : sin(u) / u;
+		double droop = webtx_subshift(t) ? sinc * sinc : sinc;	/* linear steps: sinc^2; held: sinc */
+
+		/* Schroeder's phases (quadratic in the column) keep the sum's peaks low */
+		t->hell_or[x] = (float)cos(ph);
+		t->hell_oi[x] = (float)sin(ph);
+		t->hell_sr[x] = (float)cos(w);
+		t->hell_si[x] = (float)sin(w);
+		t->hell_g[x] = (float)(1.0 / (2.3 * sqrt((double)most)) / droop);
+	}
+	return 0;
+}
+
+/* The next HELL sample. */
+static inline void webtx_hell_sample(struct webtx *t, float *i, float *q)
+{
+	float si = 0, sq = 0, up = 1, down = 0;
+	unsigned x;
+
+	if (t->hell_done || !t->hell_ncols) {
+		*i = *q = 0;
+		return;
+	}
+	if (t->hell_pos < t->hell_edge) {	/* from the row before to this one */
+		up = (float)(0.5 - 0.5 * cos(WEBDSP_PI * (t->hell_pos + 0.5) / t->hell_edge));
+		down = 1 - up;
+	}
+	for (x = 0; x < t->hell_ncols; x++) {
+		float a = t->hell_cur[x] * up + t->hell_prev[x] * down, r = t->hell_or[x], m = t->hell_oi[x];
+
+		if (a > 0) {
+			si += a * t->hell_g[x] * r;
+			sq += a * t->hell_g[x] * m;
+		}
+		t->hell_or[x] = r * t->hell_sr[x] - m * t->hell_si[x];
+		t->hell_oi[x] = r * t->hell_si[x] + m * t->hell_sr[x];
+	}
+	*i = si;
+	*q = sq;
+	if (++t->hell_pos < t->hell_row_len)
+		return;
+	t->hell_pos = 0;
+	for (x = 0; x < t->hell_ncols; x++) {	/* the tones' magnitudes back to 1 now and then */
+		float g = 1 / sqrtf(t->hell_or[x] * t->hell_or[x] + t->hell_oi[x] * t->hell_oi[x]);
+
+		t->hell_or[x] *= g;
+		t->hell_oi[x] *= g;
+	}
+	memcpy(t->hell_prev, t->hell_cur, sizeof(t->hell_cur));
+	if (++t->hell_rows_sent < t->hell_rows_total) {
+		webtx_hell_row(t, t->hell_rows_sent, t->hell_cur);
+	} else if (t->hell_repeat) {
+		t->hell_rows_sent = 0;
+		webtx_hell_row(t, 0, t->hell_cur);
+	} else if (t->hell_rows_sent == t->hell_rows_total) {
+		memset(t->hell_cur, 0, sizeof(t->hell_cur));	/* one row more: the last one fades out */
+	} else {
+		t->hell_done = 1;
+	}
+}
+
+/* n samples at the player's rate (webtx_rate) into out (I in the low byte, Q in the high), as the
+ * player takes them. */
 static inline void webtx_generate(struct webtx *t, uint16_t *out, unsigned n)
 {
-	double step = 2 * WEBDSP_PI * t->offset_hz / TX_RATE, ramp = 1.0 / (0.005 * TX_RATE);
+	double step = 2 * WEBDSP_PI * t->offset_hz / webtx_rate(t), ramp = 1.0 / (0.005 * TX_RATE);
 	float scale = (float)(127.0 * t->digital);
 	unsigned s;
 
@@ -582,6 +808,9 @@ static inline void webtx_generate(struct webtx *t, uint16_t *out, unsigned n)
 			}
 			t->tone_phase[0] = fmod(t->tone_phase[0], 2 * WEBDSP_PI);
 			t->tone_phase[1] = fmod(t->tone_phase[1], 2 * WEBDSP_PI);
+			break;
+		case WEBTX_HELL:
+			webtx_hell_sample(t, &i, &q);
 			break;
 		case WEBTX_IQ: {
 			uint32_t have = t->q_wr - t->q_rd;
@@ -639,7 +868,8 @@ static inline void webtx_generate(struct webtx *t, uint16_t *out, unsigned n)
 /* Where a transmission in t's mode at offset may put energy, Hz from the LO: lo..hi. Always the LO
  * itself (the check's constants go out there, and the null's residue stays there), then the mode's
  * width around the offset: SSB 0-3 kHz to its side, AM +-3 kHz, FM Carson's +-(deviation + 3 kHz),
- * the tones +-100 Hz, CW +-250 Hz (its 5 ms edges), I/Q anything within +-24 kHz. */
+ * the tones +-100 Hz, CW +-250 Hz (its 5 ms edges), I/Q anything within +-24 kHz, HELL its width
+ * and 300 Hz (its rows' edges) to each side. */
 static inline void webtx_span(const struct webtx *t, double offset, double *lo, double *hi)
 {
 	double a = offset, b = offset;
@@ -652,6 +882,7 @@ static inline void webtx_span(const struct webtx *t, double offset, double *lo, 
 	case WEBTX_TONE: a = b = offset + t->tone_hz; a -= 100; b += 100; break;
 	case WEBTX_TWOTONE: a = offset + 600; b = offset + 2000; break;
 	case WEBTX_IQ: a = offset - TX_RATE / 2.0; b = offset + TX_RATE / 2.0; break;
+	case WEBTX_HELL: a = offset - t->hell_width / 2 - 300; b = offset + t->hell_width / 2 + 300; break;
 	default: a = offset - 250; b = offset + 250; break;
 	}
 	*lo = a < 0 ? a : 0;
