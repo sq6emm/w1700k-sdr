@@ -259,6 +259,43 @@ Past 8 MS/s `txstream` plays **banked** (`"banked":true`, the default above 8 MS
   owes at once. 12.3 MS/s and above fall apart. The server restores +0x250 and the two banks'
   words when the stream ends.
 
+## Pattern generator: 16 MS/s, 12 bits [measured, 2026-12-20]
+
+Past 11.85 MS/s (`"pattern": true`, the default there; page rates 12.8 / 14.22 / 16 MS/s) the core
+writes each sample into the band's TX pattern generator instead of the TX LO-leakage words. Names
+come from MediaTek's own register header for the MT7990 family (a leaked mt_wifi tree,
+`bellwether_coda/bn0_phydfe_ctrl.h`): BN +0xfc00..+0xfc10 are TXPTN_CTL_0..5, +0xfcf0..+0xfcfc its
+status, and +0xfc08 (CTL_2) is a DC word, **Q [27:16], I [11:0], 12 bits each**.
+
+- With the tone generator's start above, bin 0 and EN_TONE (fc00 = 0x82040000, then 0xc2040000),
+  the generator plays the DC word. One write carries I and Q together (no skew), so a sample costs
+  one 56 ns write: 640 MHz / 40 = **16 MS/s with no sample late**. Lateness starts at 16.8 MS/s.
+- A complex tone from a table: 73 dB on the receiver, 16 dB above the TX LO-leakage DAC at full
+  scale. The mirror is 28 dB down at 1.25 MHz and 18 dB down at 4.8 MHz (no correction applied).
+- The stream (OCC_BENCH_STREAM_PATTERN) still carries signed bytes and plays them times 16, so the
+  12 bits are not yet used end to end. 16 MS/s for 30 s: 963 MB, no datagram lost, no sample late.
+  With the receiver streaming, one start-up and one 1.6 ms underrun were seen.
+- The server saves the eleven words the setup writes (tx_pattern_setup) and puts them back when the
+  stream ends. The carrier's null stays in the TX LO-leakage words.
+- Field names worth knowing from the same header:
+  - fc00: MANU [31], EN_TONE [30], CAL_MODE_EN [29], ..., INIT_PHASE_EN [7], MANU_IP [6:0].
+  - fc04: EN_FIFO [31], EN_UP2X [30], EN_SYNC [29], EN_RAMP [28], EN_WEIGHT [27], FORCE_VALID
+    [23], FORCE_DC [22], DPD_SEL [21], TRIG_BY_AWG [12], SOURCE_SEL [11:10] (what we called the
+    chain select), PN_RST [9], PN_BYPASS [8].
+  - Chain +0xd010: TX_MEM_EN [19], TX_PTN_MEM_SELECT [16].
+- What the header suggests and the hardware so far shows:
+  - **TRIG_BY_AWG stalls the generator**: its counter at +0xfcf0 stops and the output goes quiet,
+    as if waiting for an arbitrary waveform generator's trigger. No header, firmware or driver
+    names that block's registers, and the stock firmware never sets the bit.
+  - EN_FIFO and EN_RAMP change nothing visible.
+  - The stock RF test's "mode 0xc" (fc04 = 0x90800200) gives only a real 5 MHz square tone.
+  - **chain +0xd010 bit 19 makes the per-chain tables** at +0x9000, +0x9500, +0x9a00, +0xb000 and
+    +0xb500 writable (mask 0x07ff3fff, 144 words each, initialised to 0x1001, about 1.0 in Q12).
+    They look like the memory-polynomial DPD's LUTs (five paths, MEM_DPD in TXFE_102..104), not
+    samples.
+  - The DFE "MemDPD" capture engine (XCAP) captures nothing on band 0 or band 2, in any mode, with
+    or without transmission, without the stock OTFIQ calibration's setup.
+
 ## Other wide sources [measured, 2026-12-20]
 
 - **The analog chain is wide.** An 8 MS/s complex square wave's harmonics reach the receiver out
@@ -272,7 +309,7 @@ Past 8 MS/s `txstream` plays **banked** (`"banked":true`, the default above 8 MS
   0x3420; +0xfc00 = W | 1 << 30; chain +0xd008 [7:6] = 3. W = 0x82000000 | step << 16 | bin << 8:
   f = bin x 0.625 MHz x 2^step (step 4: 10 MHz, out to +-150 MHz; step 3: 5 MHz), below the LO
   as 0x60 - bin; [21] two tones at +-f, [26] a comb. The tone is a square complex one (-3f at
-  -11 dB, +5f). No amplitude field (+0xfc08 and +0xfd34 change nothing). One +0xfc00 write retunes
+  -11 dB, +5f). No amplitude field: +0xfd34 changes nothing, and +0xfc08 is the DC word, which takes over at bin 0 (above). One +0xfc00 write retunes
   it. Not wired into the server. Beware: on 2.4 GHz Bluetooth and Wi-Fi around look like random
   tones; a real one is there 100 % of the time.
 - **No arbitrary-sample path beyond these.** No block that plays a sample buffer into the DAC was
@@ -292,7 +329,7 @@ remainder; 0 puts it on the centre; the images of a 5 kHz offset are about 38 dB
 **Transmit** keys the chain and the key button (or the ` key held) keys the carrier, with a local
 sidetone; the keyer sends text at a speed, once or as a beacon. In I/Q, a WAV file (stereo, 16-bit,
 48 kHz, I left, Q right) is played, looped if asked; or, with **from the network**, what arrives
-over UDP at up to 8 MS/s (2.4 GHz only, above). A red line on the spectrum marks the TX
+over UDP at up to 16 MS/s (2.4 GHz only, above). A red line on the spectrum marks the TX
 frequency, a shaded band the signal. **Advanced: I/Q balance** sets the gain (±3 dB) and phase
 (±20°) of Q against I, live while the slider moves, to lower the image against another receiver.
 

@@ -62,12 +62,13 @@ is not measured yet. Only into a dummy load, or an antenna your licence covers.
 HELL writes text on the waterfall: up to 86 kHz wide from the I/Q, or across
 up to 32 MHz of the receiver's band with the other 5/6 GHz chip's synthesizer
 hopping from pixel to pixel (~1300 hops a second). On 2.4 GHz it also plays
-I/Q from the network at up to 11.85 MS/s: UDP datagrams to the unit, pushed
+I/Q from the network at up to 16 MS/s: UDP datagrams to the unit, pushed
 through the WM's idle command ring straight into a DSP core's memory, which
 writes them into the chain's DAC (`tools/txstream/send.py` sends a file, paced;
 8 MS/s for a minute with no sample short while the receiver runs; past 8 MS/s
 the core preloads the TX LO-leakage words' per-gain-step bytes and steps the
-step selector, three writes for two samples).
+step selector, three writes for two samples; past 11.85 MS/s it writes each
+sample, I and Q at once, into the TX pattern generator's 12-bit DC word).
 See [docs/transmit.md](docs/transmit.md).
 
 ## Links slower than 10 GbE

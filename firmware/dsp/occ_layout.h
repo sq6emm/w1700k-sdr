@@ -70,6 +70,15 @@
 					 * other takes the next four samples' I and Q in a write each
 					 * (OCC_TXS_BANK; Q 0x20 above I). I and Q change at once. Slots and
 					 * words as OCC_BENCH_STREAM; a sample every BENCH_VALUE2 cycles */
+#define OCC_BENCH_SEQ	6		/* a register sequencer: BENCH_VALUE words from the table at
+					 * OCC_SAMPLE_AT (at most OCC_SEQ_MAX) into BENCH_ADDR, one every
+					 * BENCH_VALUE2 cycles, round and round until TXS_STOP is not 0
+					 * (BENCH_COUNT words, if not 0); BENCH_MISMATCH counts late ones */
+#define OCC_SEQ_MAX	2048
+#define OCC_BENCH_STREAM_PATTERN 7	/* the transmit stream into the band's TX pattern generator's DC
+					 * word (BENCH_ADDR, BN +0xfc08: Q [27:16], I [11:0], 12 bits
+					 * each): a write a sample, the slots' signed bytes times 16;
+					 * slots as OCC_BENCH_STREAM, a sample every BENCH_VALUE2 cycles */
 #define OCC_TXS_SEL	0x0014		/* 8 words for +0x250: bank 0's steps 0..3, bank 1's */
 #define OCC_TXS_BANK	0x0034		/* the core's own addresses of bank 0's and bank 1's I words */
 /* The transmit stream's words (txs.h writes FILLED, the player PLAYED) and its ring. */

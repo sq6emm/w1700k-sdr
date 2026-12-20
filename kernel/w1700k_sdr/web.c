@@ -2441,10 +2441,82 @@ struct txs_report {
 	uint32_t rate;			/* samples a second */
 };
 
+/* The band's TX pattern generator as a DAC (pattern stream): its DC word BN +0xfc08 (Q [27:16], I
+ * [11:0], 12 bits) takes a sample in one write. The generator's tone start (stock WM sequence, plus
+ * fc04 = chain << 10 | 0x100 and chain +0xd008 [7:6] = 3, which band 0 needs) with bin 0 and
+ * EN_TONE (fc00 [30]): it then plays the DC word [measured: 16 MS/s, mirror -28 dBc]. The words it
+ * changes, saved first and put back by tx_pattern_restore. */
+#define TXPAT_N 11
+static void tx_pattern_addrs(int band, int chain, uint32_t a[TXPAT_N])
+{
+	a[0] = webtx_bn(band, 0xfc00);
+	a[1] = webtx_bn(band, 0xfd00);
+	a[2] = webtx_wfcomm(band, 0xd4d0);
+	a[3] = webtx_wfcomm(band, 0xd4d8);
+	a[4] = webtx_bn(band, 0xfc04);
+	a[5] = webtx_bn(band, 0xfc08);
+	a[6] = webtx_bn(band, 0xfc0c);
+	a[7] = webtx_bn(band, 0x4);
+	a[8] = webtx_bn(band, 0x8);
+	a[9] = webtx_bn(band, 0xfc20);
+	a[10] = webtx_chain(band, chain, 0xd008);
+}
+
+static int tx_pattern_setup(int band, int chain, uint32_t saved[TXPAT_N], char *why, size_t len)
+{
+	uint32_t a[TXPAT_N], r[TXPAT_N][4], k;
+
+	tx_pattern_addrs(band, chain, a);
+	for (k = 0; k < TXPAT_N; k++) {
+		r[k][0] = WR_C_R32;
+		r[k][1] = a[k];
+		r[k][2] = r[k][3] = 0;
+	}
+	if (tx_program((const uint32_t (*)[4])r, TXPAT_N, saved, why, len))
+		return -1;
+	{
+		uint32_t w[][4] = {
+			{ WR_C_W32, a[1], saved[1] & ~0x80000000U, 0 },
+			{ WR_C_W32, a[2], 1U << (24 + chain) | 0x101f1f01U, 0 },
+			{ WR_C_W32, a[3], 0x101f1f00U, 0 },
+			{ WR_C_W32, a[4], (uint32_t)chain << 10 | 0x100U, 0 },
+			{ WR_C_W32, a[0], 0x82040000U, 0 },
+			{ WR_C_W32, a[5], 0, 0 },
+			{ WR_C_W32, a[6], 0x3420U, 0 },
+			{ WR_C_W32, a[7], 0x1b600000U, 0 },
+			{ WR_C_W32, a[8], 0x1b600000U, 0 },
+			{ WR_C_W32, a[9], 1, 0 },
+			{ WR_C_W32, a[6], 0x3421U, 0 },
+			{ WR_C_W32, a[6], 0x3420U, 0 },
+			{ WR_C_W32, a[0], 0xc2040000U, 0 },
+			{ WR_C_W32, a[10], saved[10] | 0xc0U, 0 },
+		};
+
+		return tx_program((const uint32_t (*)[4])w, sizeof(w) / sizeof(w[0]), NULL, why, len);
+	}
+}
+
+static void tx_pattern_restore(int band, int chain, const uint32_t saved[TXPAT_N])
+{
+	uint32_t a[TXPAT_N], w[TXPAT_N][4], k;
+	char e2[WR_ERR];
+
+	tx_pattern_addrs(band, chain, a);
+	for (k = 0; k < TXPAT_N; k++) {	/* the generator's own word first: it stops */
+		w[k][0] = WR_C_W32;
+		w[k][1] = a[k];
+		w[k][2] = saved[k];
+		w[k][3] = 0;
+	}
+	tx_program((const uint32_t (*)[4])w, TXPAT_N, NULL, e2, sizeof(e2));
+}
+
 /*
- * {"op":"txstream","on":true,"rate","port","format","skew_ns","banked","timeout_s"}: I/Q from the
- * network, at up to 8 MS/s, or 11.85 MS/s banked, on band 0 (2.4 GHz), while keyed (op tx, mode
- * tone) and checked. Banked (the default past 8 MS/s; OCC_BENCH_STREAM_BANKED): the core writes
+ * {"op":"txstream","on":true,"rate","port","format","skew_ns","banked","pattern","timeout_s"}: I/Q
+ * from the network, at up to 8 MS/s, 11.85 MS/s banked or 16 MS/s pattern, on band 0 (2.4 GHz),
+ * while keyed (op tx, mode tone) and checked. Pattern (the default past 11.85 MS/s;
+ * OCC_BENCH_STREAM_PATTERN): the core writes each sample, I and Q at once, into the TX pattern
+ * generator's 12-bit DC word (tx_pattern_setup), the bytes times 16. Banked (the default past 8 MS/s; OCC_BENCH_STREAM_BANKED): the core writes
  * the next four samples' I and Q into the TX LO-leakage words of steps not playing, a word each, and
  * steps the TX gain step selector (RFINTF +0x250 [26:20]) a sample at a time: three writes for two
  * samples, I and Q changing at once (no skew to make up). UDP
@@ -2464,7 +2536,9 @@ static int tx_stream(const char *json, char *err, size_t len)
 	double rate = 8e6, skew_ns = 56, timeout_s = 3, v, t_last, t_report = 0, t_poll = 0, t_start;
 	uint32_t under_seen = 0;	/* the player's count at the last poll: an underrun once data came after it */
 	unsigned port = 5555, period, i, k;
-	int cs16 = 0, fd = -1, ok = 0, band, chain, verified, banked = 0, flag;
+	int cs16 = 0, fd = -1, ok = 0, band, chain, verified, banked = 0, pattern = 0, flag;
+	uint32_t pat_saved[TXPAT_N] = { 0 };
+	int pat_have = 0;
 	uint32_t bank_saved[5] = { 0 };	/* banked: +0x250, the banks' I and Q words, put back at the end */
 	int bank_have = 0;
 	char fmt[8] = "", why[96] = "";
@@ -2484,14 +2558,18 @@ static int tx_stream(const char *json, char *err, size_t len)
 		timeout_s = v;
 	if (wh_json(json, "format", fmt, sizeof(fmt)) == 's')
 		cs16 = !strcmp(fmt, "cs16");
-	banked = rate > 8e6;	/* past 8 MS/s only banked */
-	if (wh_json_bool(json, "banked", &flag) == 1)
+	pattern = rate > TXS_BANKED_MAX;	/* past 11.85 MS/s only the pattern generator */
+	if (wh_json_bool(json, "pattern", &flag) == 1)
+		pattern = flag;
+	banked = !pattern && rate > 8e6;	/* past 8 MS/s banked */
+	if (!pattern && wh_json_bool(json, "banked", &flag) == 1)
 		banked = flag;
-	if (banked)
-		skew_ns = 0;	/* the step selector changes I and Q at once */
-	if (!(rate >= 10e3 && rate <= (banked ? TXS_BANKED_MAX : 8e6))) {
-		snprintf(err, len, banked ? "rate 10 kS/s..11.85 MS/s banked (three 56 ns writes for two samples)"
-				   : "rate 10 kS/s..8 MS/s (two DAC writes a sample, 56 ns each: 8 MS/s measured)");
+	if (banked || pattern)
+		skew_ns = 0;	/* the step selector, or the one DC word, changes I and Q at once */
+	if (!(rate >= 10e3 && rate <= (pattern ? TXS_PATTERN_MAX : banked ? TXS_BANKED_MAX : 8e6))) {
+		snprintf(err, len, pattern ? "rate 10 kS/s..16 MS/s pattern (a 56 ns write a sample)" :
+			 banked ? "rate 10 kS/s..11.85 MS/s banked (three 56 ns writes for two samples)"
+				: "rate 10 kS/s..8 MS/s (two DAC writes a sample, 56 ns each: 8 MS/s measured)");
 		return -1;
 	}
 	period = (unsigned)lrint(DSP_HZ / rate);
@@ -2633,6 +2711,11 @@ static int tx_stream(const char *json, char *err, size_t len)
 			if (tx_program((const uint32_t (*)[4])tab, TXS_NSLOTS, NULL, why, sizeof(why)))
 				goto fail;
 		}
+		if (pattern) {
+			if (tx_pattern_setup(band, chain, pat_saved, why, sizeof(why)))
+				goto fail;
+			pat_have = 1;
+		}
 		if (banked) {
 			/* the banks: TX LO-leakage words 2 and 3 (steps 8..11, 12..15); each step's code for
 			 * +0x250 [26:20] from the BN +0xfc30 table (a byte a code: the step it selects) */
@@ -2687,9 +2770,11 @@ static int tx_stream(const char *json, char *err, size_t len)
 				{ WR_C_W32, DSP0 + DSP_TXS_SLOT_BYTES, TXS_SLOT, 0 },
 				{ WR_C_W32, DSP0 + DSP_TXS_ZERO, zero, 0 },
 				{ WR_C_W32, DSP0 + DSP_TXS_STOP, 0, 0 },
-				{ WR_C_W32, DSP0 + DSP_B_ADDR, webtx_rfintf(band, chain, banked ? 0x250 : 0x660), 0 },
+				{ WR_C_W32, DSP0 + DSP_B_ADDR, pattern ? webtx_bn(band, 0xfc08) :
+								   webtx_rfintf(band, chain, banked ? 0x250 : 0x660), 0 },
 				{ WR_C_W32, DSP0 + DSP_B_ADDR2, webtx_rfintf(band, chain, 0x680), 0 },
-				{ WR_C_W32, DSP0 + DSP_B_MODE, banked ? DSP_B_STREAM_BANKED : DSP_B_STREAM, 0 },
+				{ WR_C_W32, DSP0 + DSP_B_MODE, pattern ? DSP_B_STREAM_PATTERN :
+							       banked ? DSP_B_STREAM_BANKED : DSP_B_STREAM, 0 },
 				{ WR_C_W32, DSP0 + DSP_B_VALUE2, period, 0 },
 				{ WR_C_W32, DSP0 + DSP_B_COUNT, 0, 0 },
 				{ WR_C_W32, DSP0 + DSP_FLAGS, 2, 0 },
@@ -2721,7 +2806,7 @@ static int tx_stream(const char *json, char *err, size_t len)
 	}
 	ok = 1;
 	say("tx: streaming I/Q from UDP port %u at %.0f S/s (%s, %s)", port, rate, cs16 ? "cs16" : "cs8",
-	    banked ? "banked" : "Q 56 ns ahead");
+	    pattern ? "pattern generator" : banked ? "banked" : "Q 56 ns ahead");
 	t_start = t_last = now();
 	for (;;) {
 		struct pollfd p = { fd, POLLIN, 0 };
@@ -2836,6 +2921,8 @@ end:
 		pthread_join(pusher, NULL);
 	}
 	tx_stream_halt();
+	if (pat_have)
+		tx_pattern_restore(band, chain, pat_saved);
 	if (bank_have) {
 		const uint32_t addr[5] = { webtx_rfintf(band, chain, 0x250), webtx_rfintf(band, chain, 0x668),
 					   webtx_rfintf(band, chain, 0x66c), webtx_rfintf(band, chain, 0x688),

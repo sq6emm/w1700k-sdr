@@ -409,6 +409,90 @@ static void bench(void)
 		W(OCC_BENCH_MISMATCH) = bad;
 		return;
 	}
+	if (mode == OCC_BENCH_STREAM_PATTERN) {
+		const volatile uint16_t *slot;
+		uint32_t slots = W(OCC_TXS_SLOTS), samples = W(OCC_TXS_SLOT_BYTES) / 2u;
+		const uint32_t zi = 0;	/* the generator's zero: the carrier's null stays in the TX LO words */
+		uint32_t period = W(OCC_BENCH_VALUE2), p = W(OCC_TXS_PLAYED), k = 0, under = 0, at, h;
+
+		if (slots < 2u || slots > OCC_TXS_SLOTS_MAX || !samples || samples > 0x2000u)
+			return;
+		for (k = 0; k < slots; k++) {	/* each slot inside the ITCM or the DTCM */
+			uint32_t s0 = W(OCC_TXS_ADDR + 4u * k), s1 = s0 + samples * 2u;
+
+			if (s0 & 3u || !((s1 <= 0x10000u) || (s0 >= DTCM && s1 <= DTCM + 0x10000u)))
+				return;
+		}
+		k = 0;
+		W(OCC_TXS_UNDER) = 0;
+		/* Start with the slots all but full, or 10 ms after the first (a short stream): the host's
+		 * packets now and then come 2.4 ms late, and from one slot the player would starve. */
+		while (!W(OCC_TXS_STOP) && W(OCC_TXS_FILLED) == p)
+			;
+		at = cycles();
+		while (!W(OCC_TXS_STOP) && W(OCC_TXS_FILLED) - p < slots - 1u && (int32_t)(cycles() - at) < 6400000)
+			;
+		t0 = cycles();
+		at = t0;
+		while (!W(OCC_TXS_STOP)) {
+			if (W(OCC_TXS_FILLED) == p) {
+				while ((int32_t)(cycles() - at) < 0)
+					;
+				*a = zi;
+				at += period;
+				if (p)		/* the wait for the first slot is no underrun */
+					W(OCC_TXS_UNDER) = ++under;
+				continue;
+			}
+			slot = (const volatile uint16_t *)W(OCC_TXS_ADDR + 4u * k);
+			for (uint32_t i = 0; i < samples; i++) {
+				h = slot[i];
+				while ((int32_t)(cycles() - at) < 0)
+					;
+				*a = ((uint32_t)((int32_t)(int8_t)(h >> 8) << 4) & 0xfffu) << 16 |
+				     ((uint32_t)((int32_t)(int8_t)h << 4) & 0xfffu);
+				at += period;
+				if ((int32_t)(cycles() - at) > 0)
+					bad++;
+			}
+			if (++k == slots)
+				k = 0;
+			W(OCC_TXS_PLAYED) = ++p;
+		}
+		*a = zi;
+		W(OCC_TXS_UNDER) = under;
+		W(OCC_CYCLES) = cycles() - t0;
+		W(OCC_BENCH_MISMATCH) = bad;
+		return;
+	}
+	if (mode == OCC_BENCH_SEQ) {
+		const volatile uint32_t *tab = (const volatile uint32_t *)(DTCM + OCC_SAMPLE_AT);
+		uint32_t len = va, period = W(OCC_BENCH_VALUE2), at, k = 0, done = 0;	/* not vb: no ADDR2 */
+
+		if (!len || len > OCC_SEQ_MAX)
+			return;
+		t0 = cycles();
+		at = t0;
+		while (!W(OCC_TXS_STOP) && (!n || done < n)) {
+			uint32_t v = tab[k];
+
+			if (++k == len)
+				k = 0;
+			while ((int32_t)(cycles() - at) < 0)
+				;
+			*a = v;
+			at += period;
+			done++;
+			if ((int32_t)(cycles() - at) > 0) {
+				bad++;
+				if ((int32_t)(cycles() - at) > (int32_t)(4u * period))
+					at = cycles();
+			}
+		}
+		W(OCC_CYCLES) = cycles() - t0;
+		W(OCC_BENCH_MISMATCH) = bad;
+		return;
+	}
 	if (mode == OCC_BENCH_STREAM_BANKED) {
 		const volatile uint32_t *slot;
 		uint32_t slots = W(OCC_TXS_SLOTS), groups = W(OCC_TXS_SLOT_BYTES) / 8u, z = W(OCC_TXS_ZERO);

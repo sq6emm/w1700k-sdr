@@ -93,6 +93,8 @@
 #define DSP_TXS_SEL 0x14U		/* its 8 selector words */
 #define DSP_TXS_BANK 0x34U		/* its banks' I word addresses */
 #define TXS_BANKED_MAX 11.86e6		/* 54 cycles a sample: three 56 ns writes for two samples [measured] */
+#define DSP_B_STREAM_PATTERN 7U		/* OCC_BENCH_STREAM_PATTERN: a write a sample, into BN +0xfc08 */
+#define TXS_PATTERN_MAX 16.01e6		/* 40 cycles a sample: 0 late at 16 MS/s, late from 16.8 [measured] */
 #define DSP_TXS_FILLED 0xa0U
 #define DSP_TXS_PLAYED 0xa4U
 #define DSP_TXS_STOP 0xa8U
@@ -129,6 +131,16 @@ static inline uint32_t webtx_rfintf(int band, int chain, uint32_t off)
 static inline uint32_t webtx_bn(int band, uint32_t off)
 {
 	return 0x83000000U + ((uint32_t)band << 20) + 0x80000U + off;
+}
+
+static inline uint32_t webtx_wfcomm(int band, uint32_t off)
+{
+	return 0x83000000U + ((uint32_t)band << 20) + 0xa0000U + off;
+}
+
+static inline uint32_t webtx_chain(int band, int chain, uint32_t off)
+{
+	return 0x83000000U + ((uint32_t)band << 20) + ((uint32_t)chain << 16) + off;
 }
 
 /*
