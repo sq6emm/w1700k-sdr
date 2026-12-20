@@ -4,7 +4,7 @@
  * and of the chain's TX LO-leakage words. Every write to a TX LO-leakage word is a line; any other
  * address the player reaches ends the run.
  *
- *   txp_check [unlock=NONE|TXUN|UNLK] [ai=ADDR] [aq=ADDR] [words=N] [sub=S] [period=P] [zero=HEX]
+ *   txp_check [unlock=NONE|TXUN|UNLK] [ai=ADDR] [aq=ADDR] [words=N] [sub=S] [period=P] [zero=HEX] [loop=N]
  *             [rd=N] [samples=N] [steps=N] [stop@STEP] [feed@STEP=N] [late@STEP=CYCLES]
  *
  * The ring holds sample k as I = k, Q = -k (wrapping as bytes); WR starts at rd + samples. A step
@@ -107,6 +107,8 @@ int main(int argc, char **argv)
 			B(MT7996_PROBE_TXP_SUBSHIFT) = n;
 		else if (!strncmp(argv[i], "period=", 7))
 			B(MT7996_PROBE_TXP_PERIOD) = n;
+		else if (!strncmp(argv[i], "loop=", 5))
+			B(MT7996_PROBE_TXP_LOOP) = n;
 		else if (!strncmp(argv[i], "zero=", 5))
 			B(MT7996_PROBE_TXP_ZERO) = n;
 		else if (!strncmp(argv[i], "rd=", 3))

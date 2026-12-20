@@ -317,11 +317,79 @@ static void report(uint32_t took)
 	clear();
 }
 
+#ifndef OCC_NATIVE
+#define US_COUNTER (*(volatile uint32_t *)0x86c08068u)	/* hw/mt7996/dsp.h CTRL_BASE + CTRL_CNT_1M */
+
+/* A bench request (occ_layout.h OCC_FLAG_BENCH). */
+static void bench(void)
+{
+	volatile uint32_t *a = (volatile uint32_t *)W(OCC_BENCH_ADDR), *b = (volatile uint32_t *)W(OCC_BENCH_ADDR2);
+	uint32_t n = W(OCC_BENCH_COUNT), mode = W(OCC_BENCH_MODE), va = W(OCC_BENCH_VALUE), vb = W(OCC_BENCH_VALUE2);
+	uint32_t last = 0, bad = 0, t0, u0;
+
+	if (!b)
+		b = a, vb = va;
+	if (mode == OCC_BENCH_PLAY) {
+		const volatile uint16_t *ring = (const volatile uint16_t *)(DTCM + OCC_SAMPLE_AT);
+		uint32_t len = va ? va : 1, period = vb, at, k = 0, h;
+
+		t0 = cycles();
+		at = t0;
+		for (uint32_t i = 0; i < n; i++) {
+			h = ring[k];
+			if (++k == len)
+				k = 0;
+			while ((int32_t)(cycles() - at) < 0)
+				;
+			*a = (uint32_t)(h & 0xffu) * 0x01010101u;
+			*b = (uint32_t)(h >> 8) * 0x01010101u;
+			at += period;
+			if ((int32_t)(cycles() - at) > 0)
+				bad++;
+		}
+		W(OCC_CYCLES) = cycles() - t0;
+		W(OCC_BENCH_MISMATCH) = bad;
+		return;
+	}
+	u0 = US_COUNTER;
+	t0 = cycles();
+	if (mode == OCC_BENCH_READ)
+		for (uint32_t i = 0; i < n; i += 2) {
+			last = *a;
+			last ^= *b;
+		}
+	else if (mode == OCC_BENCH_WRITE)
+		for (uint32_t i = 0; i < n; i += 2) {
+			*a = va;
+			*b = vb;
+		}
+	else
+		for (uint32_t i = 0; i < n; i += 2) {
+			*a = va;
+			bad += *a != va;
+			*b = vb;
+			bad += *b != vb;
+		}
+	W(OCC_CYCLES) = cycles() - t0;
+	W(OCC_BENCH_US) = US_COUNTER - u0;
+	W(OCC_BENCH_LAST) = last;
+	W(OCC_BENCH_MISMATCH) = bad;
+}
+#endif
+
 /* One request served. */
 void occ_serve(uint32_t req)
 {
 	uint32_t flags = W(OCC_FLAGS), every = W(OCC_EVERY), t0 = cycles(), took;
 	float threshold = F(OCC_THRESHOLD);
+
+#ifndef OCC_NATIVE
+	if (flags & OCC_FLAG_BENCH) {
+		bench();
+		W(OCC_DONE) = req;
+		return;
+	}
+#endif
 
 	if (flags & OCC_FLAG_RESET) {
 		clear();

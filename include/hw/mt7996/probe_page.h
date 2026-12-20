@@ -476,6 +476,9 @@
 #define MT7996_PROBE_TXP_SUBSHIFT         (MT7996_PROBE_TXP_BASE + 0x24u)	/* 2^n interpolation steps a sample, n <= 4 */
 #define MT7996_PROBE_TXP_LATE             (MT7996_PROBE_TXP_BASE + 0x28u)	/* sub-steps more than 4 samples late */
 #define MT7996_PROBE_TXP_WORDS            (MT7996_PROBE_TXP_BASE + 0x2cu)	/* 1..8 consecutive words from each address */
+/* 0, or n (1..RING_SAMPLES): the first n samples of the ring played over and over, WR not looked at
+ * (a test signal the host need not feed). Taken at the start. */
+#define MT7996_PROBE_TXP_LOOP             (MT7996_PROBE_TXP_BASE + 0x30u)
 #define MT7996_PROBE_TXP_END              (MT7996_PROBE_TXP_BASE + 0x40u)
 /* The ring: the gap between the occupancy block and the WM's first pack buffer. */
 #define MT7996_PROBE_TXP_RING             0x0090b900u

@@ -123,6 +123,20 @@ class Player(unittest.TestCase):
             self.assertEqual(writes, [], args)
             self.assertEqual(end['state'], 3, args)
 
+    def test_a_loop_plays_its_first_samples_round_and_round_without_the_host(self):
+        # WR is never advanced: the ring's first 5 samples, over and over, and never starved
+        writes, states, end = self.run_player('loop=5', 'samples=0', 'sub=0', 'period=1000', 'steps=1000')
+        p = self.pairs(writes)
+        self.assertEqual([(i, q) for _, i, q in p[:12]], [(k % 5, -(k % 5)) for k in range(12)])
+        self.assertEqual(end['state'], 1)
+        self.assertEqual(end['underruns'], 0)
+        self.assertGreater(end['rd'], 12)
+
+    def test_a_loop_longer_than_the_ring_is_refused(self):
+        writes, _, end = self.run_player('loop=0x2000', 'steps=1000')
+        self.assertEqual(writes, [])
+        self.assertEqual(end['state'], 3)
+
     def test_a_held_up_player_counts_it_and_goes_on(self):
         writes, _, end = self.run_player('samples=100', 'steps=3000', 'late@1000=100000')
         self.assertEqual(end['late'], 1)

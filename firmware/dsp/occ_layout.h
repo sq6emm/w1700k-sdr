@@ -33,6 +33,28 @@
 #define OCC_CYCLES	0x0064		/* the core's cycles from the request to the answer */
 #define OCC_REPORTS	0x0068		/* reports written since the program started */
 
+/* A bench request (FLAGS has OCC_FLAG_BENCH): the core reads or writes BENCH_ADDR (and, when
+ * BENCH_ADDR2 is not 0, BENCH_ADDR2 in turn) BENCH_COUNT times in its own view, interrupts off,
+ * and answers with its cycles in OCC_CYCLES and the 1 MHz counter's in BENCH_US. The account
+ * of the snapshots is not touched. For measuring what the core's bus does, nothing else. */
+#define OCC_FLAG_BENCH	2
+#define OCC_BENCH_ADDR	0x0070
+#define OCC_BENCH_ADDR2	0x0074
+#define OCC_BENCH_COUNT	0x0078
+#define OCC_BENCH_MODE	0x007c		/* OCC_BENCH_* */
+#define OCC_BENCH_VALUE	0x0080		/* written to BENCH_ADDR */
+#define OCC_BENCH_VALUE2 0x0084		/* ... and to BENCH_ADDR2 */
+#define OCC_BENCH_LAST	0x0088		/* the last word read */
+#define OCC_BENCH_US	0x008c
+#define OCC_BENCH_MISMATCH 0x0090	/* read-backs that were not the word written */
+#define OCC_BENCH_READ	0		/* reads alone */
+#define OCC_BENCH_WRITE	1		/* writes alone */
+#define OCC_BENCH_CHECK	2		/* each write read back */
+#define OCC_BENCH_PLAY	3		/* a player: BENCH_COUNT samples from the 16-bit ring at OCC_SAMPLE_AT
+					 * (I low byte, Q high, BENCH_VALUE of them, round and round) into
+					 * BENCH_ADDR (I) and BENCH_ADDR2 (Q), one every BENCH_VALUE2 cycles;
+					 * BENCH_MISMATCH counts the samples it was late for */
+
 #define OCC_DATA	0x0100
 #define OCC_REPORT	0x8000
 #define OCC_SAMPLE_AT	0xd000

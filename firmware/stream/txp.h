@@ -43,7 +43,7 @@
 
 struct txp {
 	uint32_t on, poll, period, step, next, rd, ai, aq;
-	uint32_t subshift, sub, starved, words;
+	uint32_t subshift, sub, starved, words, loop;
 	int32_t ti, tq;			/* the sample being stepped to */
 	int32_t i0, q0, di, dq;		/* the step's start and increment, << 16 */
 };
@@ -88,7 +88,7 @@ static inline void txp_put_zero(const struct txp *t)
 static inline void txp_init(struct txp *t)
 {
 	t->on = t->poll = t->period = t->step = t->next = t->rd = t->ai = t->aq = 0;
-	t->subshift = t->sub = t->starved = t->words = 0;
+	t->subshift = t->sub = t->starved = t->words = t->loop = 0;
 	t->ti = t->tq = t->i0 = t->q0 = t->di = t->dq = 0;
 }
 
@@ -105,7 +105,11 @@ static inline void txp_next(struct txp *t)
 	uint32_t wr = txp_rd(MT7996_PROBE_TXP_WR), h;
 	int32_t i, q;
 
-	if (wr == t->rd) {
+	if (t->loop) {		/* a test signal: the ring's first `loop` samples, round and round */
+		h = txp_rd16(MT7996_PROBE_TXP_RING + 2u * (t->rd % t->loop));
+		t->rd++;
+		txp_wr(MT7996_PROBE_TXP_RD, t->rd);
+	} else if (wr == t->rd) {
 		if (!t->starved) {
 			t->starved = 1;
 			txp_wr(MT7996_PROBE_TXP_UNDERRUNS, txp_rd(MT7996_PROBE_TXP_UNDERRUNS) + 1u);
@@ -140,7 +144,8 @@ static inline void txp_start(struct txp *t)
 	t->ai = txp_rd(MT7996_PROBE_TXP_ADDR_I);
 	t->aq = txp_rd(MT7996_PROBE_TXP_ADDR_Q);
 	t->words = txp_rd(MT7996_PROBE_TXP_WORDS);
-	if (t->words < 1u || t->words > 8u || !txp_addr_ok(t->ai) || !txp_addr_ok(t->aq) ||
+	t->loop = txp_rd(MT7996_PROBE_TXP_LOOP);
+	if (t->words < 1u || t->words > 8u || t->loop > MT7996_PROBE_TXP_RING_SAMPLES || !txp_addr_ok(t->ai) || !txp_addr_ok(t->aq) ||
 	    !txp_addr_ok(t->ai + 4u * (t->words - 1u)) || !txp_addr_ok(t->aq + 4u * (t->words - 1u)) || shift > 4u ||
 	    period < (MT7996_PROBE_TXP_MIN_PERIOD << shift) || !txp_lifted()) {
 		txp_wr(MT7996_PROBE_TXP_CTL, 0);

@@ -1,6 +1,6 @@
 # The transmitter
 
-The unit can transmit: CW, SSB, AM, FM, test tones and arbitrary I/Q, from its own web page, on
+The unit can transmit: CW, SSB, AM, FM, test tones, HELL (text on a waterfall) and arbitrary I/Q, from its own web page, on
 any of its three bands: band 0 (the MT7976, 2.1-2.75 GHz) and bands 1 and 2 (the MT7977s,
 4.6-7.5 GHz), from chain 1 of the band the receiver is on. The page's microphone is the modulation source; an I/Q file can be
 played instead. It is for experiments by radio amateurs whose licence allows them, into a load
@@ -26,7 +26,7 @@ The pieces:
 | | |
 | --- | --- |
 | `firmware/stream/txp.h` | the player in our WM: complex 8-bit samples from a ring in the probe page, at 48 kHz, linearly interpolated in four steps, written into every TXLO word of the chain (the hardware picks the one of its gain step). It runs in the control slice, so the stream's producer loses nothing |
-| `kernel/w1700k_sdr/webtx.h` | the keying recipe, the power table, the modulators and the CW keyer |
+| `kernel/w1700k_sdr/webtx.h` | the keying recipe, the power table, the modulators, the CW keyer and the HELL font and layout |
 | `kernel/w1700k_sdr/web.c` | keying and unkeying (each word it changes is read and put back), the thread that feeds the player, the checks below |
 | `platform/.../web/tx.js` | the page's transmitter panel: the microphone, an I/Q file, the key |
 | `tools/txbench/` | the bench the recipe came from |
@@ -109,6 +109,71 @@ the opposite sideband is 28-35 dB down on band 1 and 35-40 dB on band 2 at full 
 PA codes. The neighbouring receiver sees band 1 about 10 dB weaker than band 2: coupling, not
 necessarily power.
 
+## HELL: text on the waterfall
+
+`mode: "hell"` draws text on a waterfall. A 5x7 font, a column of the text's pixels a tone, the
+columns side by side across `hell_width` (both sides of the TX frequency, the I/Q being complex),
+a row of pixels `hell_row_ms` of time; on a waterfall that scrolls down the text stands upright
+(`hell_flip` for one that scrolls up). `hell_chars` characters a line, broken at spaces, `|` a
+break; `hell_repeat` sends it over and over. Every lit column of a row is a tone of its own, so
+the power of a row is shared among them; the player's roll-off towards its rate is made up per
+column. HELL plays at 96 kS/s (`hell_rate`, 48000 or 96000; 192 kS/s outruns the feeder), so its
+width is at most 86 kHz.
+
+### Wide HELL: across the receiver's whole band
+
+`{"op":"txhop"}` writes the text across tens of MHz, wider than any I/Q the player can make: the
+receiver stays on its band (1 or 2, an MT7977) and the *other* MT7977 transmits a constant carrier,
+its synthesizer hopping from lit pixel to lit pixel. A program of up to 128 `RF_HOLD` ops (the
+synthesizer's words alone, no lock, within ±16 MHz of the last lock) runs in the WM as one ioctl:
+about 1300 hops a second [measured, 2026-12-20], against ~200 with a tune per hop. Each lit column
+is 8 frequencies across 0.8 of its width, visited there and back; a blank row parks the carrier
+beyond the receiver's band. A width past ±16 MHz of the centre falls back to full tunes (slow).
+The page: HELL, **across the whole band…** and its width in MHz (30 by default); it turns on the
+peak waterfall (a hop dwells a short while in each place, so the mean dilutes it) at 10 frames a
+second. Both bands' LO ranges and the transmit ranges must take the text and the park frequency.
+
+| `txhop` | |
+| --- | --- |
+| `band` | the transmitting band, 1 or 2, not the receiver's (default the other) |
+| `center_hz`, `width_hz` | where the text goes (100 kHz..400 MHz; within ±16 MHz for HOLD hops) |
+| `text`, `chars`, `repeat` | as HELL |
+| `row_ms` | a row of pixels, 20..5000 ms (1000) |
+| `fill` | frequencies a lit column, 1..16 (8) |
+| `dwell_us` | a pause at each frequency, 0..20000 |
+| `power` | dB |
+
+The `tx.hell` stats member then carries `hopping`, `hops_s`, `lo`, `hi`, `hold` (1: HOLD
+programs) and `hold_status`. The key off (or any unkey) ends it, the band put back where it was.
+
+## How fast could it go? [measured, 2026-12-20]
+
+The player's 96 kS/s is the feeder's limit (an ioctl of 126 samples between the receiver's
+sweeps), not the chain's. Measured on band 0, chain 1, into a load:
+
+- **One word is enough.** Any single TXLO word of the eight (`words: 1`) gives the same output as
+  all eight; the words do not alias each other on reading back. A sample is two writes, not 16.
+- **The DAC is flat to at least 450 kHz at 1 MS/s.** `{"op":"txloop"}` (while keyed in `tone`,
+  after its check) has the WM player play a test signal of its own from the ring, round and round
+  (`TXP_LOOP`), at up to the player's 1 MHz: tones at 100, 300 and 450 kHz come out within 4 dB
+  of each other (the sample-and-hold's sinc). Images at ±fs are 7-20 dB down: there is no
+  reconstruction filter.
+- **The DSP can drive it at 8 MS/s.** DSP core 0 (640 MHz, `firmware/dsp/occ.c`) reaches band 0's
+  PHY at the WM's addresses (bands 1 and 2 read `0xfee1c001` from it: each core its own band) and
+  writes a TXLO word in 56 ns (17.8 M writes/s; a read takes 184 ns). Its timed player
+  (`OCC_BENCH_PLAY`: a ring of 4096 samples in its DTCM into the I and Q words, a sample every
+  N cycles) played 12.8 million samples at 8 MS/s with none late, a tone at 3.6 MHz as strong as
+  one at 300 kHz; at 10 MS/s every sample is late (two writes are 112 ns). The 56 ns between the
+  I and the Q write puts a mirror image up that grows with frequency (3 dB under the tone at
+  3.6 MHz); a Q computed 56 ns ahead brings it to -36 dBc.
+- **What is missing** for a stream of ~8 MS/s from the network: a bulk path from the host into
+  the chip (~16 MB/s: a WFDMA ring towards the chip, or the download engine, into SYSRAM, then
+  MEM_DMA into the DSP's DTCM, which already runs at 0.9 GB/s). The DTCM holds 0.5 ms at 8 MS/s.
+
+No block of the MT7996 plays arbitrary I/Q at the PHY rate as far as we found: its test-signal
+generator, ICAP (capture only) and the vendor driver's test modes (frames, continuous TX, a
+carrier, a tone) are all there is.
+
 ## On the page
 
 The **Transmitter** panel: a mode (CW, USB, LSB, AM, FM, tone, 2-tone, I/Q), the TX frequency
@@ -131,6 +196,9 @@ frequency, a shaded band the signal. **Advanced: I/Q balance** sets the gain (±
 | `txset` `{...}` | the same settings without the power, at once (not queued behind the radio) |
 | `cw` `{key}` | the CW key |
 | `txset` `{cw_text, wpm, repeat}` | the keyer; an empty text stops it |
+| `txset` `{hell_text, hell_width, hell_row_ms, hell_chars, hell_rate, hell_repeat, hell_flip}` | HELL's text and layout |
+| `txhop` `{...}` | wide HELL (above) |
+| `txloop` `{rate, subshift, words, samples, f1, a1 .. f4, a4}` | a test signal from the player alone: up to four complex tones (whole cycles in `samples`), at `rate` up to 1 MS/s (`rate << subshift` at most 1 MHz), into `words` words; while keyed, until the unkey |
 
 Binary WebSocket frames from the page that keyed: `u8` 1, `u8` 0, then 16-bit mono audio at
 16 kHz; or `u8` 2, `u8` 0, then 16-bit I, Q pairs at 48 kHz. At most 4096 bytes a frame.
