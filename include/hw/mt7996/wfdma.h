@@ -206,6 +206,11 @@
 /* bits 15:8 not checked on readback (reserved) */
 
 /* Hardware ring assignment, single PCIe.                  [static, measured] */
+/* TX rings 0..15 are data rings (WPDMA_INFO_EXT TX_DMAD_RING_NUMBER = 16): through the DMA
+ * scheduler straight to the PSE. TX 16 and above are event rings into MCU_DMA0 RX (16 + n ->
+ * RX n): TX 18/19 (mt76's data rings) land in the WA's RX2/RX3, which our WA leaves unarmed, so
+ * a frame queued there is fetched and held [measured, 2026-12-20]. */
+#define MT7996_TXQ_DATA0			0u	/* our data ring: band 2 test frames */
 #define MT7996_TXQ_FWDL				16u	/* FW_SCATTER payload, 128 desc */
 #define MT7996_TXQ_MCU_WM			17u	/* download-era commands, 256 desc */
 #define MT7996_TXQ_BAND0			18u	/* data, 2048 desc (band 1 shares) */

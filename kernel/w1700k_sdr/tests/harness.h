@@ -77,9 +77,22 @@ static inline u32 get_unaligned_le32(const void *p)
 	return le32toh(v);
 }
 
+static inline u16 get_unaligned_le16(const void *p)
+{
+	const u8 *b = p;
+
+	return (u16)(b[0] | b[1] << 8);
+}
+
 static inline void put_unaligned_le32(u32 v, void *p)
 {
 	v = htole32(v);
+	memcpy(p, &v, sizeof(v));
+}
+
+static inline void put_unaligned_le16(u16 v, void *p)
+{
+	v = htole16(v);
 	memcpy(p, &v, sizeof(v));
 }
 

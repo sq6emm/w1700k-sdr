@@ -11,6 +11,7 @@
 #endif
 #include "hw/mt7996/host.h"
 #include "hw/mt7996/mcu_map.h"
+#include "hw/mt7996/wfdma.h"
 
 struct sdr_fixed_map { u32 phys, mapped, size; };
 
@@ -27,6 +28,8 @@ static const struct { u32 first, last; } sdr_read_windows[] = {
 	SDR_WINDOW(MT7996_TOP_BASE, 0x1000),		/* host CSR page: LPCR, FW_STATE */
 	SDR_WINDOW(MT7996_WM_ROM_BASE, 0x10000),	/* MCU ROM */
 	SDR_WINDOW(MT7996_WM_ULM1_BASE, 0x10000),	/* patch SRAM */
+	SDR_WINDOW(MT7996_BAR_MCU_DMA0, 0x1000),	/* MCU_DMA0 rings, through the fixed window */
+	SDR_WINDOW(MT7996_WFDMA0_BASE, 0x1000),		/* host WFDMA0 rings */
 };
 #undef SDR_WINDOW
 

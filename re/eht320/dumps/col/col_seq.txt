@@ -1,0 +1,37 @@
+# column body  (36 columns, left to right; "SQ6EMM" 5x7 font, x2 vertically, row 0 = +160 MHz)
+ 0 col_00.bin
+ 1 col_01.bin
+ 2 col_01.bin
+ 3 col_01.bin
+ 4 col_02.bin
+ 5 col_03.bin
+ 6 col_04.bin
+ 7 col_05.bin
+ 8 col_06.bin
+ 9 col_07.bin
+10 col_08.bin
+11 col_03.bin
+12 col_09.bin
+13 col_10.bin
+14 col_01.bin
+15 col_01.bin
+16 col_11.bin
+17 col_03.bin
+18 col_12.bin
+19 col_01.bin
+20 col_01.bin
+21 col_01.bin
+22 col_05.bin
+23 col_03.bin
+24 col_12.bin
+25 col_13.bin
+26 col_14.bin
+27 col_13.bin
+28 col_12.bin
+29 col_03.bin
+30 col_12.bin
+31 col_13.bin
+32 col_14.bin
+33 col_13.bin
+34 col_12.bin
+35 col_03.bin

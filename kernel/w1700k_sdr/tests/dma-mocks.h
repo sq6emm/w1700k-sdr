@@ -267,7 +267,8 @@ static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t dma,
 {
 	struct mapping *m = mapping(dma, bytes, dir);
 
-	CHECK(dev == DEVICE && dir == DMA_FROM_DEVICE);
+	/* A TX copy is taken back only to fill in its own bus addresses. */
+	CHECK(dev == DEVICE && (dir == DMA_FROM_DEVICE || dir == DMA_TO_DEVICE));
 	m->cpu = true;
 	cpu_syncs++;
 	log_event("sync_cpu", 0, bytes);
@@ -297,7 +298,7 @@ static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t dma
 {
 	struct mapping *m = mapping(dma, bytes, dir);
 
-	CHECK(dev == DEVICE && dir == DMA_FROM_DEVICE && m->cpu);
+	CHECK(dev == DEVICE && (dir == DMA_FROM_DEVICE || dir == DMA_TO_DEVICE) && m->cpu);
 	m->cpu = false;
 	device_syncs++;
 	log_event("sync_device", 0, bytes);
@@ -399,6 +400,12 @@ static inline struct mt76_ring_vector ring_reference(enum sdr_dma_queue queue)
 	case SDR_DMA_WM_TX: return mt76_ring_wm_tx;
 	case SDR_DMA_WM_RX:
 		return (struct mt76_ring_vector){ mt76_ring_wm_rx.base, sdr_dma_wm_rx_count };
+	case SDR_DMA_BAND2_TX:
+		/* mt76 sizes data rings at 2048; this ring only carries test frames. */
+		return (struct mt76_ring_vector){ 0xd4300, 256 };
+	case SDR_DMA_WA_RX:
+		/* mt76 sizes it at 1024; here it carries only a stock firmware's replies. */
+		return (struct mt76_ring_vector){ 0xd4510, 64 };
 	}
 	CHECK(false);
 	return (struct mt76_ring_vector){ 0, 0 };

@@ -280,13 +280,19 @@ status, and +0xfc08 (CTL_2) is a DC word, **Q [27:16], I [11:0], 12 bits each**.
 - Field names worth knowing from the same header:
   - fc00: MANU [31], EN_TONE [30], CAL_MODE_EN [29], ..., INIT_PHASE_EN [7], MANU_IP [6:0].
   - fc04: EN_FIFO [31], EN_UP2X [30], EN_SYNC [29], EN_RAMP [28], EN_WEIGHT [27], FORCE_VALID
-    [23], FORCE_DC [22], DPD_SEL [21], TRIG_BY_AWG [12], SOURCE_SEL [11:10] (what we called the
-    chain select), PN_RST [9], PN_BYPASS [8].
+    [23], FORCE_DC [22], DPD_SEL [21], TRIG_BY_AWG [12], SOURCE_SEL [11:10], PN_RST [9],
+    PN_BYPASS [8]. The 2026 MT7990/MT7992 firmware writes [12:10] as one 3-bit chain select
+    (mask 0xffffe3ff, value chain<<10), and the hardware agrees (below).
   - Chain +0xd010: TX_MEM_EN [19], TX_PTN_MEM_SELECT [16].
 - What the header suggests and the hardware so far shows:
-  - **TRIG_BY_AWG stalls the generator**: its counter at +0xfcf0 stops and the output goes quiet,
-    as if waiting for an arbitrary waveform generator's trigger. No header, firmware or driver
-    names that block's registers, and the stock firmware never sets the bit.
+  - **There is no AWG behind "TRIG_BY_AWG"**: bit 12 is the top bit of the chain select. With
+    fc04 [12:10] = 0..3 chain 1 plays; 4..7 silence it, and the output sample at +0xfcf0 reads 0
+    with the valid flag +0xfcf8 [31] clear. That first looked like a generator waiting for a
+    trigger. No firmware (2024 stock, 2026 linux-firmware MT7990/92/96, the WM ROM, the DSP) and no
+    open source (mt76, MediaTek's feeds and softmac_mt76) has a sample player; the vendor's own
+    TX tone (halPhyStartTxTone, 2026) also writes the DC word at fc08 from the CPU.
+  - +0xfcf0 follows the output sample (0 when silent), +0xfcf8 [31] valid, [30:16] the
+    ramp window gain. fc14..fc1c and fcc0..fcec are not implemented (writes do not stick).
   - EN_FIFO and EN_RAMP change nothing visible.
   - The stock RF test's "mode 0xc" (fc04 = 0x90800200) gives only a real 5 MHz square tone.
   - **chain +0xd010 bit 19 makes the per-chain tables** at +0x9000, +0x9500, +0x9a00, +0xb000 and

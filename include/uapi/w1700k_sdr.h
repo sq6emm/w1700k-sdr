@@ -23,6 +23,8 @@
 #define W1700K_SDR_CAP_CTL (1U << 7)
 #define W1700K_SDR_CAP_LED (1U << 8)
 #define W1700K_SDR_CAP_PUSH (1U << 9)
+#define W1700K_SDR_CAP_MAC_TX (1U << 10)
+#define W1700K_SDR_CAP_MCU_MSG (1U << 11)
 
 /* Static identity, served without touching the device. */
 struct w1700k_sdr_info {
@@ -299,4 +301,59 @@ struct w1700k_sdr_push {
 	__u32 timeout_ms;	/* in: 0 (take what fits now) .. 10000 */
 };
 #define W1700K_SDR_PUSH _IOWR('Q', 0x22, struct w1700k_sdr_push)
+
+/*
+ * MAC_TX (W1700K_SDR_CAP_MAC_TX): data frames on host WFDMA0 TX 0, a data ring (through the
+ * DMA scheduler to the PSE; the TXD's TGID picks the band), in the cut-through format. `data` holds the 76-byte TXD + TXP template, then the
+ * frame (802.11 header and body, 1..W1700K_SDR_MAC_TX_FRAME_MAX bytes); the driver fills the
+ * TXP's buffer list and token and queues the frame `repeat` times (0: only reap). Completed
+ * descriptors are reaped first. `queued`: on the ring after the call; `completed`: reaped by
+ * this call; `dma_index`: the ring's DMA_IDX. What the MAC does with the frame is the firmware's
+ * MAC state; the driver sets none. -ENXIO until the rings are bound.
+ */
+#define W1700K_SDR_MAC_TX_TXWI 76U
+#define W1700K_SDR_MAC_TX_FRAME_MAX (6U * 4095U)
+struct w1700k_sdr_mac_tx {
+	__aligned_u64 data;	/* in: user pointer */
+	__u32 bytes;		/* in: 76 + frame bytes */
+	__u32 repeat;		/* in: 0..64 */
+	__u32 queued;		/* out */
+	__u32 completed;	/* out */
+	__u32 dma_index;	/* out */
+	__s32 result;		/* out */
+};
+#define W1700K_SDR_MAC_TX _IOWR('Q', 0x23, struct w1700k_sdr_mac_tx)
+
+/*
+ * MCU_MSG (W1700K_SDR_CAP_MCU_MSG): one MCU command packet as the caller built it (32-byte TXD,
+ * header, body; 48..4096 bytes), queued on host WFDMA0 TX 17 (the WM command ring); then every
+ * event on RX 0 and RX 1 (a stock WM answers through the WA, on RX 1) for up to timeout_ms is
+ * copied to `events` back to back as {__u32 word; data; padded to 4}, word = bytes | ring << 28. Collection stops after the first event whose header sequence byte (offset 0x25)
+ * equals `seq` (seq 0: collect until the timeout). With W1700K_SDR_MCU_MSG_RX_ONLY nothing is sent.
+ * For a firmware that is not ours (the stock WM): -EBUSY while a stream or a download runs, -ENXIO
+ * before the rings are bound, -EAGAIN when MCU_DMA0 RX ring 1 has no free descriptor (nothing
+ * queued: a packet fetched with nowhere to go would hold that engine).
+ */
+#define W1700K_SDR_MCU_MSG_RX_ONLY 1U
+#define W1700K_SDR_MCU_MSG_MIN 48U
+#define W1700K_SDR_MCU_MSG_MAX 4096U
+#define W1700K_SDR_MCU_MSG_EVENTS_MAX 65536U
+struct w1700k_sdr_mcu_msg {
+	__aligned_u64 cmd;	/* in: user pointer */
+	__aligned_u64 events;	/* in: user pointer */
+	__u32 cmd_bytes;	/* in: MIN..MAX (ignored with RX_ONLY) */
+	__u32 events_cap;	/* in: 64..EVENTS_MAX */
+	__u32 timeout_ms;	/* in: 1..30000 */
+	__u32 flags;		/* in */
+	__u32 seq;		/* in: 0..255 */
+	__u32 events_bytes;	/* out */
+	__u32 n_events;		/* out */
+	__u32 matched;		/* out: 1 when the seq event arrived */
+	__u32 dropped;		/* out: events consumed that did not fit */
+	__u32 tx_queued;	/* out: packets on TX 17 the device has not fetched */
+	__u32 rx1_room;	/* out: free MCU_DMA0 RX ring 1 descriptors, at the end */
+	__s32 result;		/* out */
+	__u32 reserved;
+};
+#define W1700K_SDR_MCU_MSG _IOWR('Q', 0x24, struct w1700k_sdr_mcu_msg)
 #endif

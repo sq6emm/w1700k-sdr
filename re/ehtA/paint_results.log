@@ -1,0 +1,50 @@
+eht_paint self-test OK (1500/3920 tones exact, decode ok)
+
+=== seg_block=6 nsym=4 ncw=97 params={'ncw': 97, 'L': 1944, 'nshrt': 340, 'npunc': 68, 'nrep': 0, 'extra_symbol': False}
+ 1.96 1.61 1.59 1.63 3.41 1.59]
+   naive systematic  points exact: 0.8195  EVM vs target -4.7 dB
+   optimised         points exact: 0.2964  EVM vs target -27.0 dB
+S2 band   13 tones (1.0 MHz, 0% of data tones), amp~40: in-band EVM naive -2.3 dB / opt -17.2 dB; mean OOB power per tone rel. to in-band tone power: naive -5.5 / opt -26.9 dB; points exact in band (opt) 0.9808; PAPR(opt) 14.2 dB
+S2 band  128 tones (10.0 MHz, 3% of data tones), amp~40: in-band EVM naive -3.3 dB / opt -34.6 dB; mean OOB power per tone rel. to in-band tone power: naive -5.7 / opt -26.8 dB; points exact in band (opt) 0.9980; PAPR(opt) 13.4 dB
+S2 band  400 tones (31.2 MHz, 10% of data tones), amp~40: in-band EVM naive -3.2 dB / opt -32.1 dB; mean OOB power per tone rel. to in-band tone power: naive -5.8 / opt -26.5 dB; points exact in band (opt) 0.9994; PAPR(opt) 12.9 dB
+S3 protected-band fraction sweep (all in-band tones weight 1e6; how many in-band points still wrong):
+   protected 50%: in-band points wrong 0.0003, in-band EVM -37.5 dB, wrong bits in band 0 / 94080
+   protected 70%: in-band points wrong 0.0005, in-band EVM -38.9 dB, wrong bits in band 3 / 131712
+   protected 80%: in-band points wrong 0.0103, in-band EVM -37.8 dB, wrong bits in band 252 / 150528
+   protected 85%: in-band points wrong 0.1201, in-band EVM -30.6 dB, wrong bits in band 4115 / 159936
+   protected 90%: in-band points wrong 0.3382, in-band EVM -26.1 dB, wrong bits in band 12550 / 169344
+   protected 95%: in-band points wrong 0.5451, in-band EVM -24.2 dB, wrong bits in band 21958 / 178752
+
+=== seg_block=12 nsym=4 ncw=97 params={'ncw': 97, 'L': 1944, 'nshrt': 340, 'npunc': 68, 'nrep': 0, 'extra_symbol': False}
+ 1.84 1.71 1.53 1.71 3.29 1.71]
+   naive systematic  points exact: 0.8289  EVM vs target -4.7 dB
+   optimised         points exact: 0.3017  EVM vs target -27.0 dB
+S2 band   13 tones (1.0 MHz, 0% of data tones), amp~40: in-band EVM naive -4.4 dB / opt -inf dB; mean OOB power per tone rel. to in-band tone power: naive -6.0 / opt -26.9 dB; points exact in band (opt) 1.0000; PAPR(opt) 14.3 dB
+/work/eht_paint.py:132: RuntimeWarning: divide by zero encountered in log10
+  return 10 * np.log10((abs(e) ** 2).mean() / (abs(ref) ** 2).mean())
+S2 band  128 tones (10.0 MHz, 3% of data tones), amp~40: in-band EVM naive -2.7 dB / opt -inf dB; mean OOB power per tone rel. to in-band tone power: naive -5.7 / opt -26.8 dB; points exact in band (opt) 1.0000; PAPR(opt) 13.2 dB
+S2 band  400 tones (31.2 MHz, 10% of data tones), amp~40: in-band EVM naive -3.1 dB / opt -inf dB; mean OOB power per tone rel. to in-band tone power: naive -5.6 / opt -26.5 dB; points exact in band (opt) 1.0000; PAPR(opt) 13.0 dB
+S3 protected-band fraction sweep (all in-band tones weight 1e6; how many in-band points still wrong):
+   protected 50%: in-band points wrong 0.0001, in-band EVM -48.0 dB, wrong bits in band 0 / 94080
+   protected 70%: in-band points wrong 0.0003, in-band EVM -49.1 dB, wrong bits in band 7 / 131712
+   protected 80%: in-band points wrong 0.0114, in-band EVM -41.5 dB, wrong bits in band 288 / 150528
+   protected 85%: in-band points wrong 0.1202, in-band EVM -31.0 dB, wrong bits in band 4166 / 159936
+   protected 90%: in-band points wrong 0.3290, in-band EVM -26.5 dB, wrong bits in band 12556 / 169344
+   protected 95%: in-band points wrong 0.5421, in-band EVM -24.1 dB, wrong bits in band 21964 / 178752
+
+=== seg_block=1 nsym=4 ncw=97 params={'ncw': 97, 'L': 1944, 'nshrt': 340, 'npunc': 68, 'nrep': 0, 'extra_symbol': False}
+ 1.84 1.65 1.63 1.65 3.31 1.63]
+   naive systematic  points exact: 0.8144  EVM vs target -4.7 dB
+   optimised         points exact: 0.2680  EVM vs target -27.1 dB
+S2 band   13 tones (1.0 MHz, 0% of data tones), amp~40: in-band EVM naive -3.0 dB / opt -28.8 dB; mean OOB power per tone rel. to in-band tone power: naive -5.7 / opt -27.7 dB; points exact in band (opt) 0.9808; PAPR(opt) 14.3 dB
+S2 band  128 tones (10.0 MHz, 3% of data tones), amp~40: in-band EVM naive -3.2 dB / opt -22.6 dB; mean OOB power per tone rel. to in-band tone power: naive -5.5 / opt -27.5 dB; points exact in band (opt) 0.9980; PAPR(opt) 13.3 dB
+S2 band  400 tones (31.2 MHz, 10% of data tones), amp~40: in-band EVM naive -3.1 dB / opt -43.7 dB; mean OOB power per tone rel. to in-band tone power: naive -5.5 / opt -26.7 dB; points exact in band (opt) 0.9994; PAPR(opt) 13.0 dB
+S3 protected-band fraction sweep (all in-band tones weight 1e6; how many in-band points still wrong):
+   protected 50%: in-band points wrong 0.0003, in-band EVM -30.9 dB, wrong bits in band 0 / 94080
+   protected 70%: in-band points wrong 0.0045, in-band EVM -32.2 dB, wrong bits in band 93 / 131712
+   protected 80%: in-band points wrong 0.0142, in-band EVM -31.3 dB, wrong bits in band 375 / 150528
+   protected 85%: in-band points wrong 0.1303, in-band EVM -28.6 dB, wrong bits in band 4270 / 159936
+   protected 90%: in-band points wrong 0.3418, in-band EVM -26.2 dB, wrong bits in band 12548 / 169344
+   protected 95%: in-band points wrong 0.5565, in-band EVM -23.8 dB, wrong bits in band 21956 / 178752
+picture 'SQ6EMM' (14 symbols x 3920 tones, lit fraction 0.40): naive lit/dark power contrast 5.9 dB, lit EVM -3.5 dB, dark tones with power > 4x ideal (2): 0.180
+picture 'SQ6EMM' (14 symbols x 3920 tones, lit fraction 0.40): opt lit/dark power contrast 22.5 dB, lit EVM -49.9 dB, dark tones with power > 4x ideal (2): 0.480

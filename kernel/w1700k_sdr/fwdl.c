@@ -31,6 +31,7 @@ struct sdr_fwdl {
 	struct pci_dev *pdev;
 	struct sdr_mmio io;
 	struct sdr_dma_ring *tx, *wm, *rx;
+	struct sdr_dma_ring *wa_rx;	/* RX 1, read only by sdr_fwdl_msg */
 	struct mutex lock;
 	struct mutex wm_lock;	/* the WM ring: a download, or a push */
 	bool streaming;		/* lock is held by a stream, which leaves the WM ring alone */
@@ -542,6 +543,105 @@ void sdr_fwdl_stream_end(struct sdr_fwdl *loader)
 /* MCU_DMA0 RX ring 1 (BASE, CNT, CIDX, DIDX) in the BAR's fixed window: no remap, so safe beside
  * the stream's pump. */
 #define SDR_MCU_RX1 (MT7996_BAR_MCU_DMA0 + 0x510u)
+
+void sdr_fwdl_set_wa_rx(struct sdr_fwdl *loader, struct sdr_dma_ring *rx)
+{
+	if (loader)
+		loader->wa_rx = rx;
+}
+
+static u32 sdr_fwdl_rx1_room(struct sdr_fwdl *loader)
+{
+	u32 cnt = loader->io.ops->read32(loader->io.ctx, SDR_MCU_RX1 + 4) & 0xfff;
+	u32 cidx = loader->io.ops->read32(loader->io.ctx, SDR_MCU_RX1 + 8) & 0xfff;
+	u32 didx = loader->io.ops->read32(loader->io.ctx, SDR_MCU_RX1 + 12) & 0xfff;
+
+	return cnt && cidx < cnt && didx < cnt ? (cidx + cnt - didx) % cnt : 0;
+}
+
+int sdr_fwdl_msg(struct sdr_fwdl *loader, const u8 *cmd, u32 bytes, bool rx_only, u32 seq,
+		 u32 timeout_ms, u8 *out, u32 cap, struct sdr_fwdl_msg_result *res)
+{
+	u64 deadline;
+	u32 loops;
+	int ret;
+
+	memset(res, 0, sizeof(*res));
+	if (!loader || !out || (!rx_only && (!cmd || bytes < 48 || bytes > MT7996_WFDMA_TX_CMD_MAX)))
+		return -EINVAL;
+	if (!mutex_trylock(&loader->lock))
+		return -EBUSY;	/* a stream or a download */
+	mutex_lock(&loader->wm_lock);
+	ret = 0;
+	if (!rx_only) {
+		ret = sdr_dma_tx_reap(loader->wm);
+		if (ret > 0)
+			ret = 0;
+		if (!ret && sdr_dma_tx_queued(loader->wm) >= sdr_fwdl_rx1_room(loader))
+			ret = -EAGAIN;
+		if (!ret)
+			ret = sdr_dma_tx_submit(loader->wm, cmd, bytes);
+	}
+	deadline = ktime_get_ns() + (u64)timeout_ms * NSEC_PER_MSEC;
+	for (loops = 0; !ret && !res->matched && loops < 1000000U; loops++) {
+		bool any = false;
+		u32 r;
+
+		sdr_dma_tx_reap(loader->wm);
+		for (r = 0; r < 2 && !ret && !res->matched; r++) {
+			struct sdr_dma_ring *ring = r ? loader->wa_rx : loader->rx;
+			u32 word;
+			int n;
+
+			if (!ring)
+				continue;
+			n = sdr_dma_rx_read(ring, loader->event, sizeof(loader->event));
+			if (n == -EAGAIN)
+				continue;
+			any = true;
+			if (n == -ENOSPC || n == -EBADMSG) {
+				if (n == -ENOSPC)
+					sdr_dma_rx_next(ring, NULL, NULL);
+				res->dropped++;
+				continue;
+			}
+			if (n < 0) {
+				ret = n;
+				break;
+			}
+			if (res->out_bytes + 4u + ALIGN((u32)n, 4u) <= cap) {
+				word = (u32)n | r << 28;	/* the ring in the top bits */
+				memcpy(out + res->out_bytes, &word, 4);
+				memcpy(out + res->out_bytes + 4, loader->event, n);
+				res->out_bytes += 4u + ALIGN((u32)n, 4u);
+				res->n_events++;
+			} else {
+				res->dropped++;
+			}
+			if (seq && n > 0x25 && loader->event[0x25] == (u8)seq)
+				res->matched = 1;
+		}
+		if (ret || res->matched || any)
+			continue;
+		if (ktime_get_ns() >= deadline)
+			break;
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		if (pci_channel_offline(loader->pdev)) {
+			ret = -EIO;
+			break;
+		}
+		usleep_range(500, 1000);
+	}
+	sdr_dma_tx_reap(loader->wm);
+	res->tx_queued = sdr_dma_tx_queued(loader->wm);
+	res->rx1_room = sdr_fwdl_rx1_room(loader);
+	mutex_unlock(&loader->wm_lock);
+	mutex_unlock(&loader->lock);
+	return ret;
+}
 
 int sdr_fwdl_push(struct sdr_fwdl *loader, const u8 *data, u32 bytes, u32 chunk,
 		  u32 *accepted, u32 *queued)

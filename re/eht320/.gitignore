@@ -1,0 +1,4 @@
+dumps/*.npz
+dumps/col_run*/
+rx/**/__pycache__/
+dumps/*.npy

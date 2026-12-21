@@ -114,4 +114,14 @@ void sdr_fwdl_stream_end(struct sdr_fwdl *loader);
 int sdr_fwdl_push(struct sdr_fwdl *loader, const u8 *data, u32 bytes, u32 chunk,
 		  u32 *accepted, u32 *queued);
 
+/* One MCU command on the WM ring (unless rx_only), then the events on the WM event ring until
+ * one carries `seq` (0: until the deadline), each appended to `out` as {u32 bytes; data; pad}.
+ * -EBUSY under a stream or a download; -EAGAIN when MCU_DMA0 RX ring 1 has no room. */
+void sdr_fwdl_set_wa_rx(struct sdr_fwdl *loader, struct sdr_dma_ring *rx);
+struct sdr_fwdl_msg_result {
+	u32 out_bytes, n_events, matched, dropped, tx_queued, rx1_room;
+};
+int sdr_fwdl_msg(struct sdr_fwdl *loader, const u8 *cmd, u32 bytes, bool rx_only, u32 seq,
+		 u32 timeout_ms, u8 *out, u32 cap, struct sdr_fwdl_msg_result *res);
+
 #endif

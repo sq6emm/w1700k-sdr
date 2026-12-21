@@ -33,7 +33,7 @@ OVERLAY = BUILD / 'rootfs-overlay'
 DEFCONFIG = BUILDROOT_OUT / 'w1700k_defconfig'
 MODULE = ROOT / 'kernel/w1700k_sdr/build/w1700k_sdr.ko'
 CLIENT_DIR = ROOT / 'kernel/w1700k_sdr/build'
-CLIENTS = ('mt7996-probe', 'mt7996-download', 'mt7996-stream', 'mt7996-ctl', 'w1700k-led',
+CLIENTS = ('mt7996-probe', 'mt7996-download', 'mt7996-stream', 'mt7996-ctl', 'w1700k-led', 'w1700k-mactx', 'w1700k-mcu',
            'w1700k-key', 'w1700k-gps-line', 'w1700k-efr32-line', 'w1700k-port-link',
            'w1700k-port-leds', 'w1700k-web')
 # Our MT7996 firmware set (make -C firmware), which the unit's own web page loads without a host.

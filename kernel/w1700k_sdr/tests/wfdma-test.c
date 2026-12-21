@@ -82,14 +82,17 @@ static void init(u32 pattern)
 }
 
 /* Our writes, in order, equal mt76's; `skip_mask` drops our own interrupt
- * mask writes (mt76 masks interrupts elsewhere).
+ * mask writes (mt76 masks interrupts elsewhere). The vectors leave out the
+ * data rings' prefetch registers, so our TX 0 window (0xd4600, mt76's own
+ * value with its data rings) is checked separately.
  */
 static void compare_writes(const struct mt76_reg_write *want, unsigned int n, bool skip_mask)
 {
 	unsigned int i, j = 0;
 
 	for (i = 0; i < count; i++) {
-		if (trace[i].op != 'w' || (skip_mask && trace[i].reg == WFDMA_IRQ_MASK))
+		if (trace[i].op != 'w' || (skip_mask && trace[i].reg == WFDMA_IRQ_MASK) ||
+		    trace[i].reg == 0xd4600)
 			continue;
 		CHECK(j < n);
 		CHECK(trace[i].reg == want[j].reg && trace[i].value == want[j].value);
@@ -123,7 +126,9 @@ static void matches_mt76(void)
 		CHECK(sdr_wfdma_enable_regs(&io) == 0);
 		compare_writes(ref[p].enable, ref[p].nenable, false);
 		CHECK(*regptr(WFDMA_IRQ_MASK) == 0);
-		/* No data rings: TX band 0 and band 2 prefetch stay untouched. */
+		/* TX 0 (our data ring) gets the window mt76 gives TX 19;
+		 * TX 18 and TX 21 stay untouched. */
+		CHECK((*regptr(0xd4600) & 0xffff00ff) == 0x00e00008);
 		CHECK(*regptr(0xd4648) == mt76_wfdma_patterns[p]);
 		CHECK(*regptr(0xd4654) == mt76_wfdma_patterns[p]);
 		/* Stop masks interrupts, clears the enables as mt76 does, and

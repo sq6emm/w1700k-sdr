@@ -21,7 +21,7 @@ UNIT_PROGRAMS := keyd:w1700k-key gps:w1700k-gps-line efr32:w1700k-efr32-line por
 # built for the target (mbedtls, in the toolchain's sysroot).
 WEB_LIBS := -lmbedtls -lmbedx509 -lmbedcrypto
 SDR_CLIENTS := probe:mt7996-probe download:mt7996-download stream:mt7996-stream \
-	ctl:mt7996-ctl ledd:w1700k-led
+	ctl:mt7996-ctl ledd:w1700k-led mactx:w1700k-mactx mcu:w1700k-mcu
 module:
 	mkdir -p $(SDR)/build
 	$(MAKE) -C $(KDIR) ARCH=arm64 CROSS_COMPILE=$(CROSS_COMPILE) M=$(SDR) MO=$(SDR)/build modules

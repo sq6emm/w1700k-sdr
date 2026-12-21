@@ -8,7 +8,8 @@
  *
  * A refusal has a class. CTL_DENY_HAZARD (the eFuse, the semaphores, the MAC's disables, a
  * capture route grant, the accesses that wedge a die) is lifted only by the full unlock.
- * CTL_DENY_TX (a chain's transmit blocks and detectors, the front end's pins) is lifted by the
+ * CTL_DENY_TX (a chain's transmit blocks and detectors, the front end's pins, the MAC's
+ * transmit disable alone by a read-modify-write) is lifted by the
  * full unlock and also by the transmit unlock alone (MT7996_PROBE_OWN_WM_UNLOCK_TX_MAGIC), so an
  * owner can experiment with the transmitter, into a load and under a licence that allows it,
  * without taking the eFuse and the wedges off the list. Nothing here touches hardware, so the list is tested
@@ -31,8 +32,9 @@
 #define CTL_DENY_HAZARD	1	/* lifted only by the full unlock */
 #define CTL_DENY_TX	2	/* lifted by the full unlock or the transmit unlock */
 
-/* An MCU address a host's program does not reach: `write` with the bits `set` it would set. */
-static int ctl_mmio_denied(uint32_t addr, int write, uint32_t set)
+/* An MCU address a host's program does not reach: `write` with the bits `set` it would set and
+ * the bits `clear` it may clear (every bit for a whole-word write). */
+static int ctl_mmio_denied(uint32_t addr, int write, uint32_t set, uint32_t clear)
 {
 	addr &= ~3u;
 	/* The eFuse controller (secure.h: a write of 0x400000c0 programs a fuse) and the CONN
@@ -42,9 +44,11 @@ static int ctl_mmio_denied(uint32_t addr, int write, uint32_t set)
 		return CTL_DENY_HAZARD;
 	if (!write)
 		return 0;
-	/* The MAC's transmit and receive disables: the radio code's alone (radio.c). */
+	/* The MAC's transmit and receive disables: the radio code's alone (radio.c), except that a
+	 * read-modify-write touching TX_DIS alone is a transmit op (the MAC sending frames), which
+	 * the transmit unlock lifts; RX_DIS and the rest stay with the radio code. */
 	if (addr == MT7996_LMAC_ARB_SCR(0) || addr == MT7996_LMAC_ARB_SCR(1) || addr == MT7996_LMAC_ARB_SCR(2))
-		return CTL_DENY_HAZARD;
+		return ((set | clear) & ~MT7996_LMAC_ARB_SCR_TX_DIS) == 0 ? CTL_DENY_TX : CTL_DENY_HAZARD;
 	/* A capture route grant (cap_route.h HAZARD: the MCU hangs). */
 	if (addr == MT7996_CAP_ROUTE(0x00) || addr == MT7996_CAP_ROUTE(0x08))
 		return set != 0 ? CTL_DENY_HAZARD : 0;
@@ -82,12 +86,12 @@ static int ctl_denied(uint32_t op, uint32_t a, uint32_t b, uint32_t cc)
 {
 	switch (HW_GET(MT7996_PROBE_CTL_OP_CODE, op)) {
 	case MT7996_PROBE_CTL_OP_W32:
-		return ctl_mmio_denied(a, 1, b);
-	case MT7996_PROBE_CTL_OP_RMW32:
-		return ctl_mmio_denied(a, 1, cc);
+		return ctl_mmio_denied(a, 1, b, 0xffffffffu);
+	case MT7996_PROBE_CTL_OP_RMW32:	/* R32(a) = (R32(a) & ~b) | cc */
+		return ctl_mmio_denied(a, 1, cc, b);
 	case MT7996_PROBE_CTL_OP_R32:
 	case MT7996_PROBE_CTL_OP_POLL:
-		return ctl_mmio_denied(a, 0, 0);
+		return ctl_mmio_denied(a, 0, 0, 0);
 	case MT7996_PROBE_CTL_OP_AW:
 		return ctl_adie_denied(a, 1, b, 1, b);
 	case MT7996_PROBE_CTL_OP_ARMW:	/* what it leaves is not known here: taken as leaving `cc` alone */

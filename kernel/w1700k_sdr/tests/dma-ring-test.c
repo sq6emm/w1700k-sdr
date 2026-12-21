@@ -105,7 +105,7 @@ static void allocation(void)
 
 	clean_state();
 	CHECK(sdr_dma_ring_alloc(NULL, SDR_DMA_WM_RX, &sentinel) == -EINVAL);
-	CHECK(sdr_dma_ring_alloc(DEVICE, SDR_DMA_WM_RX + 1, &sentinel) == -EINVAL);
+	CHECK(sdr_dma_ring_alloc(DEVICE, SDR_DMA_WA_RX + 1, &sentinel) == -EINVAL);
 	CHECK(sdr_dma_ring_alloc(DEVICE, SDR_DMA_WM_RX, NULL) == -EINVAL);
 	CHECK(sentinel == (void *)1 && !calls);
 	for (mask_fail = 1; mask_fail <= 2; mask_fail++)
@@ -454,12 +454,114 @@ static void stream(void)
 	no_leaks();
 }
 
+/* Band 2 data ring: cut-through layout, TXP filled in, frame behind it. */
+static void tx_frame(void)
+{
+	static u8 txwi[SDR_DMA_TXWI_BYTES], frame[SDR_DMA_FRAME_MAX + 1];
+	struct sdr_dma_ring *r;
+	const u8 *copy;
+	u32 ctrl, i;
+	size_t len;
+	dma_addr_t at;
+
+	for (i = 0; i < sizeof(txwi); i++)
+		txwi[i] = (u8)(0xa0 + i);
+	txwi[31] &= (u8)~0x08;		/* DW7 MAC_TXD clear: the firmware's TXP */
+	for (i = 0; i < sizeof(frame); i++)
+		frame[i] = (u8)(i * 7);
+	clean_state();
+	CHECK(!sdr_dma_ring_alloc(DEVICE, SDR_DMA_BAND2_TX, &r));
+	CHECK(sdr_dma_tx_submit_frame(r, txwi, frame, 1) == -ENXIO);
+	bind_ring_queue(r, SDR_DMA_BAND2_TX);
+	CHECK(sdr_dma_tx_submit_frame(r, txwi, frame, 0) == -EINVAL);
+	CHECK(sdr_dma_tx_submit_frame(r, txwi, frame, SDR_DMA_FRAME_MAX + 1) == -EINVAL);
+	CHECK(sdr_dma_tx_submit_frame(r, NULL, frame, 1) == -EINVAL);
+	stream_address = 0xb12345000ULL;
+	for (len = 1; len <= SDR_DMA_FRAME_MAX; len = len * 3 + 5) {
+		u32 slot = r->head, nbuf = (u32)((len + 4094) / 4095);
+
+		CHECK(!sdr_dma_tx_submit_frame(r, txwi, frame, len));
+		copy = r->buffers[slot].data;
+		at = r->buffers[slot].dma + 128;
+		CHECK(!memcmp(copy, txwi, 32));	/* TXD as given */
+		CHECK(!memcmp(copy + 128, frame, len));
+		CHECK(copy[32 + 2] == (u8)slot && copy[32 + 3] == (u8)(slot >> 8));
+		CHECK(copy[32 + 7] == nbuf);
+		for (i = 0; i < nbuf; i++) {
+			u32 n = i + 1 < nbuf ? 4095 : (u32)(len - 4095 * i);
+
+			CHECK(get_unaligned_le32(copy + 40 + 4 * i) == (u32)(at + 4095 * i));
+			CHECK((u32)(copy[64 + 2 * i] | copy[65 + 2 * i] << 8) == (n | 0xbU << 12));
+		}
+		ctrl = le32_to_cpu(r->desc[slot].ctrl);
+		CHECK(le32_to_cpu(r->desc[slot].buf0) == (u32)r->buffers[slot].dma);
+		CHECK(le32_to_cpu(r->desc[slot].buf1) == (u32)at);
+		CHECK(le32_to_cpu(r->desc[slot].info) == (0xbU | 0xbU << 16));
+		CHECK(ctrl == (76U << 16 | (u32)(len < 72 ? len : 72) | 1U << 14));
+	}
+	set_index(r, r->head);
+	CHECK(sdr_dma_tx_reap(r) > 0 && !r->queued);
+	sdr_dma_ring_free_quiesced(r);
+	no_leaks();
+}
+
+/* A full MAC TXD (DW7 bit 27): the MAC's own TXP after it, 64 bytes in all. */
+static void tx_frame_mac_txd(void)
+{
+	static u8 txwi[SDR_DMA_TXWI_BYTES], frame[4 * 4095 + 1];
+	static const u32 buf_at[4] = { 40, 48, 52, 60 }, len_at[4] = { 44, 46, 56, 58 };
+	struct sdr_dma_ring *r;
+	const u8 *copy;
+	u32 i;
+	size_t len;
+	dma_addr_t at;
+
+	for (i = 0; i < sizeof(txwi); i++)
+		txwi[i] = (u8)(0xa0 + i);
+	txwi[31] |= 0x08;
+	for (i = 0; i < sizeof(frame); i++)
+		frame[i] = (u8)(i * 5);
+	clean_state();
+	CHECK(!sdr_dma_ring_alloc(DEVICE, SDR_DMA_BAND2_TX, &r));
+	bind_ring_queue(r, SDR_DMA_BAND2_TX);
+	CHECK(sdr_dma_tx_submit_frame(r, txwi, frame, 4 * 4095 + 1) == -EINVAL);
+	stream_address = 0xb12345000ULL;
+	for (len = 1; len <= 4 * 4095; len = len * 3 + 5) {
+		u32 slot = r->head, nbuf = (u32)((len + 4094) / 4095);
+
+		CHECK(!sdr_dma_tx_submit_frame(r, txwi, frame, len));
+		copy = r->buffers[slot].data;
+		at = r->buffers[slot].dma + 128;
+		CHECK(!memcmp(copy, txwi, 32));
+		CHECK(!memcmp(copy + 128, frame, len));
+		CHECK(get_unaligned_le16(copy + 32) == (slot | 0x8000));
+		CHECK(get_unaligned_le16(copy + 34) == 0 && get_unaligned_le32(copy + 36) == 0);
+		for (i = 0; i < 4; i++) {
+			u32 n = i + 1 < nbuf ? 4095 : (u32)(len - 4095 * i);
+
+			if (i < nbuf) {
+				CHECK(get_unaligned_le32(copy + buf_at[i]) == (u32)(at + 4095 * i));
+				CHECK(get_unaligned_le16(copy + len_at[i]) == (n | 0x3U << 12 | (i + 1 == nbuf ? 0x8000U : 0)));
+			} else {
+				CHECK(get_unaligned_le32(copy + buf_at[i]) == 0 && get_unaligned_le16(copy + len_at[i]) == 0);
+			}
+		}
+		CHECK(le32_to_cpu(r->desc[slot].ctrl) == (64U << 16 | (u32)(len < 72 ? len : 72) | 1U << 14));
+		set_index(r, r->head);
+		CHECK(sdr_dma_tx_reap(r) > 0);
+	}
+	sdr_dma_ring_free_quiesced(r);
+	no_leaks();
+}
+
 int main(void)
 {
 	descriptor_layout_matches_mt76();
 	allocation();
 	binding_faults();
 	tx();
+	tx_frame();
+	tx_frame_mac_txd();
 	rx();
 	stream();
 	wire_composition();

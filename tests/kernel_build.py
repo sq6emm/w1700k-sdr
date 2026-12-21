@@ -17,7 +17,7 @@ CFLAGS = ['-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
 # Kernel headers the driver sources include; the test supplies their contents.
 STUBS = ('linux/dma-mapping.h', 'linux/io.h', 'linux/mm.h', 'linux/slab.h',
          'linux/delay.h', 'linux/ktime.h', 'linux/mutex.h', 'linux/pci.h',
-         'linux/sched/signal.h', 'linux/crc32.h')
+         'linux/sched/signal.h', 'linux/crc32.h', 'linux/unaligned.h')
 
 
 def have_compiler():

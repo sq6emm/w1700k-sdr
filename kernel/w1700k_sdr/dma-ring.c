@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include "dma-ring.h"
 #include "hw/mt7996/host.h"
 #include "hw/mt7996/wfdma.h"
@@ -42,7 +43,12 @@ static const struct {
 	[SDR_DMA_FWDL_TX] = { MT7996_WFDMA0_TX_RING_BASE(MT7996_TXQ_FWDL), 128 },
 	[SDR_DMA_WM_TX] = { MT7996_WFDMA0_TX_RING_BASE(MT7996_TXQ_MCU_WM), 256 },
 	[SDR_DMA_WM_RX] = { MT7996_WFDMA0_RX_RING_BASE(MT7996_RXQ_MCU_WM), SDR_DMA_WM_RX_COUNT },
+	[SDR_DMA_BAND2_TX] = { MT7996_WFDMA0_TX_RING_BASE(MT7996_TXQ_DATA0), 256 },
+	[SDR_DMA_WA_RX] = { MT7996_WFDMA0_RX_RING_BASE(MT7996_RXQ_MCU_WA), 64 },
 };
+
+/* RX 1: a small ring of page-sized slices, never mapped to user space. */
+#define SDR_DMA_WA_RX_BYTES 4096u
 
 /* Variables rather than literals so the host tests can use a small geometry. */
 static u32 sdr_dma_wm_rx_count = SDR_DMA_WM_RX_COUNT;
@@ -260,6 +266,7 @@ int sdr_dma_ring_alloc(struct device *dev, enum sdr_dma_queue queue,
 {
 	struct sdr_dma_ring *ring;
 	u32 count, offset, i;
+	u64 stream;
 	int ret;
 
 	if (!dev || !out || (unsigned int)queue >= ARRAY_SIZE(sdr_dma_queues))
@@ -278,8 +285,10 @@ int sdr_dma_ring_alloc(struct device *dev, enum sdr_dma_queue queue,
 	ring->dev = dev;
 	ring->ndesc = count;
 	ring->bar_offset = offset;
-	ring->rx = queue == SDR_DMA_WM_RX;
-	ring->rx_bytes = ring->rx ? sdr_dma_wm_rx_bytes : 0;
+	ring->rx = queue == SDR_DMA_WM_RX || queue == SDR_DMA_WA_RX;
+	ring->rx_bytes = queue == SDR_DMA_WM_RX ? sdr_dma_wm_rx_bytes :
+			 queue == SDR_DMA_WA_RX ? SDR_DMA_WA_RX_BYTES : 0;
+	stream = queue == SDR_DMA_WM_RX ? sdr_dma_stream_bytes : (u64)count * ring->rx_bytes;
 	ring->desc = dma_alloc_coherent(dev, count * sizeof(*ring->desc),
 					 &ring->desc_dma, GFP_KERNEL);
 	ret = -ENOMEM;
@@ -298,11 +307,10 @@ int sdr_dma_ring_alloc(struct device *dev, enum sdr_dma_queue queue,
 		ret = -EINVAL;
 		ring->order = get_order(ring->rx_bytes);
 		if (ring->rx_bytes != PAGE_SIZE << ring->order ||
-		    sdr_dma_stream_bytes % ring->rx_bytes ||
-		    sdr_dma_stream_bytes / ring->rx_bytes < count ||
-		    sdr_dma_stream_bytes / ring->rx_bytes > U32_MAX >> ring->order)
+		    stream % ring->rx_bytes || stream / ring->rx_bytes < count ||
+		    stream / ring->rx_bytes > U32_MAX >> ring->order)
 			goto fail;
-		ring->slices = sdr_dma_stream_bytes / ring->rx_bytes;
+		ring->slices = stream / ring->rx_bytes;
 		ret = sdr_dma_stream_alloc(ring);
 		if (ret)
 			goto fail;
@@ -408,6 +416,106 @@ int sdr_dma_tx_submit(struct sdr_dma_ring *ring, const void *packet, size_t byte
 	ring->queued++;
 	sdr_dma_kick(ring);
 	return 0;
+}
+
+/* TXP (mt76_connac_hw_txp) offsets inside txwi, after the 32-byte TXD. */
+#define SDR_TXP 32u
+#define SDR_TXP_TOKEN (SDR_TXP + 2u)
+#define SDR_TXP_NBUF (SDR_TXP + 7u)
+#define SDR_TXP_BUF(i) (SDR_TXP + 8u + 4u * (i))
+#define SDR_TXP_LEN(i) (SDR_TXP + 32u + 2u * (i))
+#define SDR_FRAME_AT 128u	/* frame offset in the private copy */
+/* The MAC's own TXP, after a full MAC TXD (connac3 DW7 MAC_TXD; mt76's
+ * mt76_connac_hw_txp): four 16-bit tokens, then {buf0, len0, len1, buf1} pairs. */
+#define SDR_TXD7_MAC_TXD BIT(27)
+#define SDR_HW_TXP_VALID BIT(15)
+#define SDR_HW_TXP_LAST BIT(15)
+#define SDR_HW_TXP_BUF(i) (SDR_TXP + 8u + 12u * ((i) / 2) + 8u * ((i) & 1))
+#define SDR_HW_TXP_LEN(i) (SDR_TXP + 12u + 12u * ((i) / 2) + 2u * ((i) & 1))
+#define SDR_HW_TXWI_BYTES 64u	/* TXD 32 + the MAC's TXP 32 */
+
+int sdr_dma_tx_submit_frame(struct sdr_dma_ring *ring, const void *txwi,
+			    const void *frame, size_t bytes)
+{
+	struct sdr_dma_buffer *buffer;
+	struct sdr_dma_desc *desc;
+	dma_addr_t at;
+	u8 *copy;
+	size_t i, done;
+	bool mac_txd;
+	int ret = sdr_dma_ready(ring, false);
+
+	if (ret)
+		return ret;
+	if (!txwi || !frame || !bytes || bytes > SDR_DMA_FRAME_MAX)
+		return -EINVAL;
+	if ((get_unaligned_le32((const u8 *)txwi + 28) & SDR_TXD7_MAC_TXD) && bytes > 4 * 4095)
+		return -EINVAL;		/* the MAC's TXP holds four pointers */
+	if (ring->queued >= ring->ndesc - 2)
+		return -ENOSPC;
+	buffer = &ring->buffers[ring->head];
+	copy = kzalloc(SDR_FRAME_AT + bytes, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	memcpy(copy, txwi, SDR_DMA_TXWI_BYTES);
+	memcpy(copy + SDR_FRAME_AT, frame, bytes);
+	ret = sdr_dma_buffer_alloc(ring, buffer, copy, SDR_FRAME_AT + bytes);
+	kfree(copy);
+	if (ret)
+		return ret;
+	/* The TXP needs the copy's bus address: take the mapped copy back, fill
+	 * the TXP in, hand it to the device again. */
+	dma_sync_single_for_cpu(ring->dev, buffer->dma, buffer->bytes, DMA_TO_DEVICE);
+	copy = buffer->data;
+	at = buffer->dma + SDR_FRAME_AT;
+	mac_txd = get_unaligned_le32(copy + 28) & SDR_TXD7_MAC_TXD;
+	if (mac_txd) {
+		/* A full MAC TXD (DW7 bit 27): the MAC's own TXP follows it,
+		 * token then pointer pairs, the last length marked. */
+		memset(copy + SDR_TXP, 0, SDR_DMA_TXWI_BYTES - SDR_TXP);
+		put_unaligned_le16(ring->head | SDR_HW_TXP_VALID, copy + SDR_TXP);
+	} else {
+		put_unaligned_le16(ring->head, copy + SDR_TXP_TOKEN);
+	}
+	for (i = 0, done = 0; done < bytes; i++) {
+		size_t n = min_t(size_t, bytes - done, 4095);
+		dma_addr_t a = at + done;
+
+		if (mac_txd) {
+			u16 len = n | (upper_32_bits(a) & 0x7) << 12;
+
+			if (done + n == bytes)
+				len |= SDR_HW_TXP_LAST;
+			put_unaligned_le32(lower_32_bits(a), copy + SDR_HW_TXP_BUF(i));
+			put_unaligned_le16(len, copy + SDR_HW_TXP_LEN(i));
+		} else {
+			put_unaligned_le32(lower_32_bits(a), copy + SDR_TXP_BUF(i));
+			put_unaligned_le16(n | (upper_32_bits(a) & 0xf) << 12, copy + SDR_TXP_LEN(i));
+		}
+		done += n;
+	}
+	if (!mac_txd)
+		copy[SDR_TXP_NBUF] = i;
+	dma_sync_single_for_device(ring->dev, buffer->dma, buffer->bytes, DMA_TO_DEVICE);
+	desc = &ring->desc[ring->head];
+	WRITE_ONCE(desc->buf0, cpu_to_le32(lower_32_bits(buffer->dma)));
+	WRITE_ONCE(desc->buf1, cpu_to_le32(lower_32_bits(at)));
+	WRITE_ONCE(desc->info, cpu_to_le32(HW_PREP(WFDMA_DESC_TX_INFO_SDP0_HI, upper_32_bits(buffer->dma)) |
+					   HW_PREP(WFDMA_DESC_TX_INFO_SDP1_HI, upper_32_bits(at))));
+	WRITE_ONCE(desc->ctrl, cpu_to_le32(HW_PREP(WFDMA_DESC_CTRL_SD_LEN0,
+						   mac_txd ? SDR_HW_TXWI_BYTES : SDR_DMA_TXWI_BYTES) |
+					   HW_PREP(WFDMA_DESC_CTRL_SD_LEN1,
+						   min_t(size_t, bytes, SDR_DMA_CT_PARSE)) |
+					   WFDMA_DESC_CTRL_LAST_SEC1));
+	ring->head = sdr_dma_next(ring, ring->head);
+	ring->queued++;
+	sdr_dma_kick(ring);
+	return 0;
+}
+
+u32 sdr_dma_tx_dma_index(const struct sdr_dma_ring *ring)
+{
+	return ring && ring->bound ? readl(ring->regs + MT7996_WFDMA_RING_DIDX) : 0;
 }
 
 u32 sdr_dma_tx_queued(const struct sdr_dma_ring *ring)

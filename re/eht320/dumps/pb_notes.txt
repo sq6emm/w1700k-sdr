@@ -1,0 +1,3 @@
+{"file": "pb_mcs13_1.bin", "mcs": 13, "gi_us": 0.8, "nsym": 1, "a": 4, "frame_len_wo_fcs": 4890, "body_len": 4864, "expected_psdu": 4898, "expected_delim": "e431024e", "bars": "256-tone (20 MHz) on/off", "model_contrast_db_per_sym": [35.9]}
+{"file": "pb_mcs13_2.bin", "mcs": 13, "gi_us": 0.8, "nsym": 2, "a": 4, "frame_len_wo_fcs": 9790, "body_len": 9764, "expected_psdu": 9798, "expected_delim": "28649b4e", "bars": "256-tone (20 MHz) on/off", "model_contrast_db_per_sym": [35.9, 36.0]}
+{"file": "pb_mcs9_2.bin", "mcs": 9, "gi_us": 0.8, "nsym": 2, "a": 4, "frame_len_wo_fcs": 6523, "body_len": 6497, "expected_psdu": 6531, "expected_delim": "f4972b4e", "bars": "256-tone (20 MHz) on/off", "model_contrast_db_per_sym": [23.5, 23.3]}

@@ -64,10 +64,15 @@ class Guard(unittest.TestCase):
                     ('R32', 0x7C0703FC))
         self.run_(('R32', 0x7C070400), ('R32', 0x7C06FFFC))
 
-    def test_the_macs_transmit_disable_is_the_radio_codes_alone(self):
+    def test_the_macs_disables_are_the_radio_codes_but_tx_dis_alone_is_a_transmit_op(self):
         for arb in (0x820E3000, 0x820F3000, 0x830E3000):
             self.denied(('W32', arb, 0xF0007000), ('W32', arb, 0xF0007300), ('RMW32', arb, 0x100, 0), ('RMW32', arb, 0x200, 0))
             self.run_(('R32', arb), ('POLL', arb, 0x100, 0x100), ('W32', arb + 4, 0), ('W32', arb - 4, 0))
+            # TX_DIS [8] alone by a read-modify-write: lifted by the transmit unlock; any other bit,
+            # or a whole-word write, only by the full unlock.
+            self.class_of('denied-tx', ('RMW32', arb, 0x100, 0), ('RMW32', arb, 0x100, 0x100), ('RMW32', arb, 0, 0x100))
+            self.class_of('denied', ('RMW32', arb, 0x200, 0), ('RMW32', arb, 0x300, 0), ('RMW32', arb, 0x100, 0x200),
+                          ('RMW32', arb, 0xFFFFFFFF, 0xF0007200), ('W32', arb, 0xF0007200), ('W32', arb, 0x100))
 
     def test_no_capture_route_grant_is_driven(self):
         self.denied(('W32', 0x88009000, 1), ('W32', 0x88009008, 0x80000000), ('W32', 0x88009004, 1),

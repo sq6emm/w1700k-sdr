@@ -47,14 +47,15 @@
 
 /* BAR0 must reach the L1 window selector. */
 #define SDR_BAR_MIN (MT7996_HOST_L1_REMAP + 4U)
-#define SDR_RINGS 3
+#define SDR_RINGS 5
 #define SDR_CTL_TIMEOUT_MAX 10000U
 
 struct sdr_device {
 	struct pci_dev *pdev;
 	void __iomem *regs;
 	struct mutex io_lock;
-	struct mutex push_lock;	/* the loader, for PUSH, which does not take io_lock */
+	struct mutex push_lock;	/* the loader and the band 2 data ring, for PUSH and MAC_TX,
+				 * which do not take io_lock */
 	struct kref refs;
 	struct miscdevice misc;
 	struct sdr_mmio io;
@@ -318,7 +319,7 @@ static long sdr_get_info(struct sdr_device *sdr, void __user *user)
 static int sdr_engine_up_locked(struct sdr_device *sdr)
 {
 	static const enum sdr_dma_queue queues[SDR_RINGS] = {
-		SDR_DMA_FWDL_TX, SDR_DMA_WM_TX, SDR_DMA_WM_RX,
+		SDR_DMA_FWDL_TX, SDR_DMA_WM_TX, SDR_DMA_WM_RX, SDR_DMA_BAND2_TX, SDR_DMA_WA_RX,
 	};
 	unsigned int i;
 	int ret = 0;
@@ -361,6 +362,8 @@ static int sdr_engine_up_locked(struct sdr_device *sdr)
 		ret = sdr_fwdl_alloc(sdr->pdev, &sdr->io, sdr->ring[SDR_DMA_FWDL_TX],
 				     sdr->ring[SDR_DMA_WM_TX], sdr->ring[SDR_DMA_WM_RX],
 				     &sdr->loader);
+	if (!ret)
+		sdr_fwdl_set_wa_rx(sdr->loader, sdr->ring[SDR_DMA_WA_RX]);
 	return ret;
 }
 
@@ -452,7 +455,6 @@ static unsigned int sdr_session_free_locked(struct sdr_device *sdr)
 	mutex_lock(&sdr->push_lock);
 	sdr_fwdl_free(sdr->loader);
 	sdr->loader = NULL;
-	mutex_unlock(&sdr->push_lock);
 	for (i = 0; i < SDR_RINGS; i++) {
 		if (!sdr->ring[i])
 			continue;
@@ -460,6 +462,7 @@ static unsigned int sdr_session_free_locked(struct sdr_device *sdr)
 		sdr->ring[i] = NULL;
 		released++;
 	}
+	mutex_unlock(&sdr->push_lock);
 	memset(&sdr->dma, 0, sizeof(sdr->dma));
 	WRITE_ONCE(sdr->dma_exposed, false);
 	return released;
@@ -908,6 +911,101 @@ static long sdr_do_push(struct sdr_device *sdr, void __user *user)
 	return copy_to_user(user, &req, sizeof(req)) ? -EFAULT : ret;
 }
 
+static long sdr_do_mac_tx(struct sdr_device *sdr, void __user *user)
+{
+	struct w1700k_sdr_mac_tx req;
+	struct sdr_dma_ring *ring;
+	u8 *data;
+	u32 i;
+	int ret;
+
+	if (copy_from_user(&req, user, sizeof(req)))
+		return -EFAULT;
+	if (req.repeat > 64 || (req.repeat && (!req.data || req.bytes <= W1700K_SDR_MAC_TX_TXWI ||
+					       req.bytes > W1700K_SDR_MAC_TX_TXWI +
+							   W1700K_SDR_MAC_TX_FRAME_MAX)))
+		return -EINVAL;
+	data = NULL;
+	if (req.repeat) {
+		data = kvmalloc(req.bytes, GFP_KERNEL);
+		if (!data)
+			return -ENOMEM;
+		if (copy_from_user(data, u64_to_user_ptr(req.data), req.bytes)) {
+			kvfree(data);
+			return -EFAULT;
+		}
+	}
+	req.completed = req.queued = req.dma_index = 0;
+	/* Not under io_lock: a stream holds it for its life and leaves this ring alone. */
+	mutex_lock(&sdr->push_lock);
+	ring = sdr->loader ? sdr->ring[SDR_DMA_BAND2_TX] : NULL;
+	ret = ring ? sdr_dma_tx_reap(ring) : -ENXIO;
+	if (ret >= 0) {
+		req.completed = ret;
+		ret = 0;
+	}
+	for (i = 0; !ret && i < req.repeat; i++)
+		ret = sdr_dma_tx_submit_frame(ring, data, data + W1700K_SDR_MAC_TX_TXWI,
+					      req.bytes - W1700K_SDR_MAC_TX_TXWI);
+	if (ring) {
+		req.queued = sdr_dma_tx_queued(ring);
+		req.dma_index = sdr_dma_tx_dma_index(ring);
+	}
+	mutex_unlock(&sdr->push_lock);
+	kvfree(data);
+	req.result = ret;
+	return copy_to_user(user, &req, sizeof(req)) ? -EFAULT : ret;
+}
+
+static long sdr_do_mcu_msg(struct sdr_device *sdr, void __user *user)
+{
+	struct w1700k_sdr_mcu_msg req;
+	struct sdr_fwdl_msg_result res;
+	bool rx_only;
+	u8 *cmd = NULL, *out;
+	int ret;
+
+	if (copy_from_user(&req, user, sizeof(req)))
+		return -EFAULT;
+	rx_only = req.flags & W1700K_SDR_MCU_MSG_RX_ONLY;
+	if ((req.flags & ~W1700K_SDR_MCU_MSG_RX_ONLY) || !req.events || req.events_cap < 64 ||
+	    req.events_cap > W1700K_SDR_MCU_MSG_EVENTS_MAX || !req.timeout_ms || req.timeout_ms > 30000 ||
+	    req.seq > 255 || (!rx_only && (!req.cmd || req.cmd_bytes < W1700K_SDR_MCU_MSG_MIN ||
+					   req.cmd_bytes > W1700K_SDR_MCU_MSG_MAX)))
+		return -EINVAL;
+	out = kvzalloc(req.events_cap, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	if (!rx_only) {
+		cmd = kvmalloc(req.cmd_bytes, GFP_KERNEL);
+		if (!cmd || copy_from_user(cmd, u64_to_user_ptr(req.cmd), req.cmd_bytes)) {
+			ret = cmd ? -EFAULT : -ENOMEM;
+			goto out;
+		}
+	}
+	mutex_lock(&sdr->push_lock);
+	ret = sdr->loader ? sdr_fwdl_msg(sdr->loader, cmd, req.cmd_bytes, rx_only, req.seq,
+					 req.timeout_ms, out, req.events_cap, &res) : -ENXIO;
+	mutex_unlock(&sdr->push_lock);
+	if (ret == -ENXIO)
+		memset(&res, 0, sizeof(res));
+	req.events_bytes = res.out_bytes;
+	req.n_events = res.n_events;
+	req.matched = res.matched;
+	req.dropped = res.dropped;
+	req.tx_queued = res.tx_queued;
+	req.rx1_room = res.rx1_room;
+	req.result = ret;
+	if (res.out_bytes && copy_to_user(u64_to_user_ptr(req.events), out, res.out_bytes))
+		ret = -EFAULT;
+	else if (copy_to_user(user, &req, sizeof(req)))
+		ret = -EFAULT;
+out:
+	kvfree(cmd);
+	kvfree(out);
+	return ret;
+}
+
 static bool sdr_privileged_ioctl(unsigned int cmd)
 {
 	switch (cmd) {
@@ -919,6 +1017,8 @@ static bool sdr_privileged_ioctl(unsigned int cmd)
 	case W1700K_SDR_CTL:
 	case W1700K_SDR_LED:
 	case W1700K_SDR_PUSH:
+	case W1700K_SDR_MAC_TX:
+	case W1700K_SDR_MCU_MSG:
 		return true;
 	}
 	return false;
@@ -952,6 +1052,10 @@ static long sdr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return sdr_do_led(user);
 	case W1700K_SDR_PUSH:
 		return sdr_do_push(sdr, user);
+	case W1700K_SDR_MCU_MSG:
+		return sdr_do_mcu_msg(sdr, user);
+	case W1700K_SDR_MAC_TX:
+		return sdr_do_mac_tx(sdr, user);
 	}
 	return -ENOTTY;
 }
@@ -1049,7 +1153,7 @@ static int sdr_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		.capabilities = W1700K_SDR_CAP_HOST_OWN | W1700K_SDR_CAP_DOWNLOAD |
 				W1700K_SDR_CAP_RESET | W1700K_SDR_CAP_MEM |
 				W1700K_SDR_CAP_STREAM_RX | W1700K_SDR_CAP_CTL | W1700K_SDR_CAP_LED |
-				W1700K_SDR_CAP_PUSH,
+				W1700K_SDR_CAP_PUSH | W1700K_SDR_CAP_MAC_TX | W1700K_SDR_CAP_MCU_MSG,
 		.vendor = pdev->vendor, .device = pdev->device, .revision = pdev->revision,
 		.max_read = SDR_MMIO_MAX_READ, .bar0_size = sdr->io.bar_size,
 	};

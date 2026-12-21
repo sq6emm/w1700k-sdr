@@ -56,6 +56,10 @@ static const struct sdr_wfdma_setting sdr_wfdma_prefetch[] = {
 	 */
 	{ MT7996_WFDMA0_TX_RING_EXT_CTRL(MT7996_TXQ_MCU_WA), WFDMA_PREFETCH(0x040, 2),
 	  WFDMA_PREFETCH_FIELDS },
+	/* TX 0, our data ring (to the PSE, not through the WA), in the window mt76
+	 * gives TX 19; TX 18/19 are not used and stay at their reset values. */
+	{ MT7996_WFDMA0_TX_RING_EXT_CTRL(MT7996_TXQ_DATA0), WFDMA_PREFETCH(0x0e0, 8),
+	  WFDMA_PREFETCH_FIELDS },
 	{ MT7996_WFDMA0_RX_RING_EXT_CTRL(MT7996_RXQ_MCU_WM), WFDMA_PREFETCH(0x160, 2),
 	  WFDMA_PREFETCH_FIELDS },
 	/* RX 1, mt76's WA event ring: likewise not bound, window kept. */

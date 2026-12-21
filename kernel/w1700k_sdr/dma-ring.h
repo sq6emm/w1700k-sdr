@@ -17,6 +17,8 @@ enum sdr_dma_queue {
 	SDR_DMA_FWDL_TX,	/* TX 16: firmware scatter chunks */
 	SDR_DMA_WM_TX,		/* TX 17: download commands */
 	SDR_DMA_WM_RX,		/* RX 0: download replies, and the stream ring */
+	SDR_DMA_BAND2_TX,	/* TX 0: data frames, through the DMA scheduler to the PSE */
+	SDR_DMA_WA_RX,		/* RX 1: events through the WA (a stock firmware's command replies) */
 };
 
 int sdr_dma_ring_alloc(struct device *dev, enum sdr_dma_queue queue,
@@ -45,6 +47,22 @@ void sdr_dma_ring_free_quiesced(struct sdr_dma_ring *ring);
  */
 int sdr_dma_tx_submit(struct sdr_dma_ring *ring, const void *packet, size_t bytes);
 int sdr_dma_tx_reap(struct sdr_dma_ring *ring);
+
+/*
+ * TX data frame in the connac3 cut-through format: buffer 0 is the caller's
+ * TXD + TXP (txwi, SDR_DMA_TXWI_BYTES), buffer 1 the frame's first
+ * SDR_DMA_CT_PARSE bytes; the hardware fetches the whole frame through the
+ * TXP's pointers, which this fills in (nbuf, buf[], len[], and the token: the
+ * descriptor's index) over one
+ * private copy. 1..SDR_DMA_FRAME_MAX frame bytes.
+ */
+#define SDR_DMA_TXWI_BYTES 76u
+#define SDR_DMA_CT_PARSE 72u
+#define SDR_DMA_FRAME_MAX (6u * 4095u)
+int sdr_dma_tx_submit_frame(struct sdr_dma_ring *ring, const void *txwi,
+			    const void *frame, size_t bytes);
+/* The ring's DMA_IDX as the engine reports it. */
+u32 sdr_dma_tx_dma_index(const struct sdr_dma_ring *ring);
 /* Packets submitted and not yet reaped. */
 u32 sdr_dma_tx_queued(const struct sdr_dma_ring *ring);
 
