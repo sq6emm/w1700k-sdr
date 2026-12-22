@@ -38,7 +38,7 @@ class Tx(A.S):
         r = subprocess.run(['ssh', '-o', 'BatchMode=yes', UNIT, f'w1700k-txmem /dev/w1700k-sdr - {chunk << 22}'], input=blob, capture_output=True); j = json.loads(r.stdout)
         assert j['ok'], j
         s.dma = [int(a, 16) for a in j['dma']]; s.lens = [len(f) for f in frames]; s.at = [s.dma[chunk]+k*PITCH for k in range(len(frames))]; s.host = True
-    def queue(s, dw3=0xc0000800, agg=True, sn0=0, copies=1, lead=0):
+    def queue(s, dw3=0xc0000800, agg=True, sn0=0, copies=1, lead=0, wrap=4096):
         """one PLE page (TXD + TXP) per frame, all enqueued while TX is off; copies: the whole set again and again, sequence numbers running on"""
         s.flush(); s.fids = []; jobs = []
         # lead: the first PPDU after TX is opened takes 115 KB of the queue whatever the limit (29 frames of 3960 B);
@@ -53,7 +53,7 @@ class Tx(A.S):
             wr = []
             for f, (q, k, n, ag) in zip(fs, part):
                 f &= 0x1fff; s.fids.append(f)
-                t = [QN << 25 | n+32, 0x040da003, 0x28, dw3 | (sn0+q & 0xfff) << 16, 1, 0, 0x1c, 0x1fff0000, 0xff01, 0, s.at[k], n | (0x8000 if s.host else 0xc000)]
+                t = [QN << 25 | n+32, 0x040da003, 0x28, dw3 | ((sn0+q) % wrap & 0xfff) << 16, 1, 0, 0x1c, 0x1fff0000, 0xff01, 0, s.at[k], n | (0x8000 if s.host else 0xc000)]
                 wr += [(0xa0000000 | f << 15 | 4*m, x) for m, x in enumerate(t)]
             s.wr(wr)
         for i in range(0, len(s.fids), 20):

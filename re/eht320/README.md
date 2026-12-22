@@ -157,8 +157,8 @@ In the model MCS13 gains 1–3 dB more, but needs a 4890 B frame. Plot: `plots/a
 
 ### Milliseconds of arbitrary 320 MS/s waveform [measured, 2026-12-22]
 
-One transmission now carries up to 392 data symbols (5.33 ms), all of them ours, and transmissions follow each other ~53 µs apart
-(preamble included): about 99 % of the time is waveform. `tools/txiq.py IN.cs16` encodes a 320 MS/s file and sends it once (up to ~10.5 ms).
+One transmission now carries up to 392 data symbols (5.33 ms), all of them ours. (Corrected 2026-12-22: the "53 µs apart, 99 %" first written here was a
+sampling artefact; the pause is ~1 ms, see "Without end" below, which also replaces the 1024-frame limit and the lead-in.)
 Plot: `plots/stream_1ms.png` (one 1.09 ms transmission each: text, 280 MHz sweeps, 200 Msym/s QPSK).
 
 What it took (`tools/ampdu.py` does all of it):
@@ -171,14 +171,40 @@ What it took (`tools/ampdu.py` does all of it):
   0xc000 for WM CRAM, 0x8000 for host memory. `HOST_REPORT0` 0x820c0090 bit 1 set, or the PLE pages of such frames never come back.
 - **Planned length:** the MAC plans the PSDU from `TXBYTE` in `ALLOCATE_2`; frame length + 4 gives exactly what `rx/model/eht_stream.py` expects (checked 80..392 symbols).
 - **Contention:** the EDCA words that matter are 0x830e30b0..0x13c.
-- **Lead-in:** the first PPDU after TX opens takes only ~115 KB; 29 throwaway frames absorb it and every later PPDU is one whole piece.
+- **First PPDU:** it went out 20 MHz wide and took 29 frames; see below.
 
 Quality (MCS13): the frames hit the wanted points to −13.5 dB (QPSK), −14.7 (noise), −10 (sweep, text) in the model; on air the symbols match the frames
 to about −24 dB EVM for random payload, −18 dB for the QPSK. The receiver used here (band 1 through stray coupling) has deep notches, so the waveform itself reads
 −5 dB over the whole band (−10 to −11.5 dB where the coupling is good; 200 Msym/s QPSK: 9 % symbol errors).
 
-Limits: the 0.8 µs before every 12.8 µs is a copy of its end; pilots, the gaps between 80 MHz blocks and the preamble are not ours; ~1024 frames a run
-(block-ack window: nothing moves it yet), so no endless stream; the random load states remain (`tools/acload.sh`).
+Limits: the 0.8 µs before every 12.8 µs is a copy of its end; pilots, the gaps between 80 MHz blocks and the preamble are not ours; the random load states remain (`tools/acload.sh`).
+
+### Without end [measured, 2026-12-22]
+
+`tools/txiq.py IN.cs16 SECONDS` repeats up to 41 ms of 320 MS/s waveform (8 transmissions, the 16 MiB of `TX_MEM`) for as long as asked. The WM feeds the MAC
+itself (`firmware/stream/txa.h`, ~75 000 frames/s). Longest run: 302 s, 48 478 transmissions of 5.17 ms, 22.8 million frames, no MAC error; 116 transitions between
+the transmissions of a stepped test file seen on the receiver, none out of order (`tools/steps.py`). 200 Msym/s QPSK after 20 s: 7.7 % symbol errors, -11 dB
+where the coupling is good, as in single shots (`tools/streamcap.py`, `rx/steval.py`).
+
+On air 83 % of the time: 5.17 ms on, ~1.0 ms off. What it took:
+- **Sequence numbers go round** (1..PER in every PPDU). The MAC sends only numbers within ~1024 of a window start that sits at 0 and that nothing moves.
+  Number 0 itself makes the MAC take 0.75 ms longer a PPDU.
+- **The TSSI loop muted the transmitter.** Averaging 8 packets (BN+0xfd00 [30:28]), it switches it off for 8 PPDUs, on for 8, and so on, while every MAC and PHY
+  counter says all is well. Cleared, let run for 8..15 PPDUs, then stopped (`PKT_MODE` [31] = 0) it leaves it on (`Stream.hold_power`). Captures that held no burst
+  in the older sections probably come from this too.
+- **TMAC 0x830e4004 bit 16 cleared** (or ARB 0x830e3150 bit 6 set): otherwise the first PPDU goes out 20 MHz wide, 5 ms for 29 frames, and every later one starts at
+  the wrong frame.
+- **Every other PPDU on another TID** (TXD and PLE `ALLOCATE_0` [27:24]): the MAC does not aggregate across TIDs, so each PPDU starts at its own first frame.
+  Without it one PPDU cut short shifted all that followed, after ~28 s in one run.
+
+The pause: after each PPDU the MAC goes through its frames one by one (AGG SMCR0 0x830e22f0 PS state 4, ~1.6 µs a frame), frees them, plans the next. No bit of the
+AGG, ARB, TMAC and PLE control words scanned shortens it (`tools/gapscan.py`), nor do two ACs in turn (`twoq.py`) or the ack policy (`ackpol.py`). Fewer, longer frames are out: over
+4095 B the MACTX hangs whatever `MACTX_LENGTH_LIMIT` says (`bigmpdu.py`).
+
+**No register bit found switches pilots or the cyclic prefix off**, but two streams with our own beamforming profile cancel the pilots at one port, and the reserved GI code 3 halves the prefix (`re/hunt/README.md`): all 185 writable bits of the PHY's OFDM block BN+0xb000..0xb0fc were flipped one at a time with
+the receiver measuring CP, symbol period and pilots (`tools/ofdmscan.py`); none changes them. MediaTek's register header names no such field either.
+`TXFD_12` 0x8328b024 MODE [6:4] = 1, 2, 3 are the PHY's continuous STF, LTF and data: mode 3 at 320 MHz has no preamble inside, runs 3.2 ms (100-symbol PPDUs) with 18 µs pauses,
+but its data are the PHY's own (0.998 the same for two different payloads, `mode3p.py`, `mode3q.py`).
 
 ### 2-D picture (time × frequency)
 

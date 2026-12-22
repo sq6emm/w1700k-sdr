@@ -1,0 +1,8 @@
+"""iqenc2.py IN.cs16 OUT.npz [NSYM] [MCS] [Q]: a 320 MS/s complex int16 file -> A-MPDUs for two streams, 0.4 us prefix, pilots cancelled (txiq2.py sends them).
+NSYM symbols of 13.2 us (4224 samples) a transmission, at most 8 transmissions and 4096 frames; sequence numbers 1.. in each. Also s: what the port should send."""
+import sys, enc2; from enc2 import *
+if __name__ == '__main__':
+    a = np.fromfile(sys.argv[1], '<i2').astype(np.float32).reshape(-1, 2); x = (a[:, 0]+1j*a[:, 1]).astype(complex); ns = int(sys.argv[3]) if len(sys.argv) > 3 else 200; mcs = int(sys.argv[4]) if len(sys.argv) > 4 else 8; q = float(sys.argv[5]) if len(sys.argv) > 5 else .985
+    enc2.HFREE[0] = True; gi = 128; n = ns*(N+gi); x = np.concatenate([x, np.zeros(-len(x) % n)]); ro = np.exp(2j*np.pi*DT*-64/N); X = [solve_tones(z, gi)*ro for z in x.reshape(-1, n)]; top = 2*(2**(E.MCS[mcs][0]//2)-1); g = top/np.quantile(np.concatenate([np.maximum(abs(d.real), abs(d.imag)).ravel() for d in X]), q); fr = []; S_ = []
+    for k, d in enumerate(X): r = shape(d*g, mcs, 2, bytes(np.load('hdr.npy'))); fr.append(r['frames']); s = syn(bins(r['port']*ro.conj()), gi)/g; S_.append(s); print(f'transmission {k+1} of {len(X)}: {len(r["frames"])} frames, whole-signal error {err(s, x[k*n:(k+1)*n]):.1f} dB', flush=True)
+    assert len(fr) <= 8 and len(fr)*len(fr[0]) <= 4096; f = [y for z in fr for y in z]; np.savez(sys.argv[2], lens=[len(y) for y in f], bytes=np.frombuffer(b''.join(f), np.uint8), per=len(fr[0]), count=len(fr), ns=ns, mcs=mcs, nss=2, gi=gi, L=len(r['psdu']), s=np.concatenate(S_).astype(np.complex64), x=x.astype(np.complex64))

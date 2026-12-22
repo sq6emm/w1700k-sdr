@@ -1,16 +1,24 @@
-"""txiq.py IN.cs16 [NSYM]: TRANSMITS a 320 MS/s complex int16 file on band 2 (only into a dummy load, or as your licence allows).
+"""txiq.py IN.cs16 SECONDS [NSYM]: TRANSMITS a 320 MS/s complex int16 file on band 2, round and round for SECONDS (only into a dummy load, or as your
+licence allows).
 
-The file is encoded on the compute host (rx/iqenc.py) into EHT-320 transmissions of NSYM symbols (default 380: 5.17 ms) and sent once, back to
-back, ~53 us apart, out of the unit's own memory. Needs a load that ./acload.sh found good. At most ~10.5 ms a run (1024 frames)."""
-import sys; ARGS = sys.argv[1:]
-from ampdu import *
-import numpy as np
-H, RX = 'claude@192.168.12.12', '~/work/w1700k-re/ehtrx'; ns = ARGS[1] if len(ARGS) > 1 else '380'
-def sh(*a, **k): return subprocess.run(a, check=True, **k)
-sh('scp', '-q', ARGS[0], f'{H}:{RX}/out/txiq.cs16', stderr=subprocess.DEVNULL); print(subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), '../rx/remote.sh'), 'iqenc.py', 'out/txiq.cs16', 'out/txiq.npz', ns], capture_output=True, text=True).stdout.strip())
-sh('scp', '-q', f'{H}:{RX}/out/txiq.npz', '/tmp/claude-1000/s/893765047286/scratchpad/txiq.npz', stderr=subprocess.DEVNULL)
-d = np.load('/tmp/claude-1000/s/893765047286/scratchpad/txiq.npz'); o = np.concatenate([[0], np.cumsum(d['lens'])]); fr = [d['bytes'][a:b].tobytes() for a, b in zip(o, o[1:])]; c = int(d['count'])
-with Tx() as t:
-    t.edca(); t.no_report(); t.no_fill(); t.limits(int(d['per'])); t.rate(0x3cd); t.put_host(fr); t.queue(lead=29); c0 = t.rd(0x8328c084) & 0xffff
-    t.w.run([rf.rmw32(ARB, 256, 0)]); time.sleep(.02+c*int(d['ns'])*13.6e-6*1.2); t.off(); n = (t.rd(0x8328c084)-c0) & 0xffff; e = t.err()
-    print(f'sent {n} transmissions (1 lead-in + {c} wanted), errors {e[1]:#x}: {"ok" if n == c+1 and not e[1] else "NOT as planned"}')
+The file is encoded on the compute host (rx/iqenc.py) into EHT-320 transmissions of NSYM symbols (default 380: 5.17 ms), at most 8 of them (41 ms),
+and the unit repeats them out of its own memory. Between two transmissions the MAC pauses (~1 ms). Needs a load that ./acload.sh found good."""
+import sys; _A = sys.argv[1:]; sys.argv = sys.argv[:1]
+from timeline import *
+H, RX, TMP = 'claude@192.168.12.12', '~/work/w1700k-re/ehtrx', '/tmp/claude-1000/s/893765047286/scratchpad/txiq.npz'
+def encode(path, ns, out=TMP):
+    sh = lambda *a: subprocess.run(a, check=True, stderr=subprocess.DEVNULL)
+    sh('scp', '-q', path, f'{H}:{RX}/out/txiq.cs16'); r = subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), '../rx/remote.sh'), 'iqenc.py', 'out/txiq.cs16', 'out/txiq.npz', str(ns)], capture_output=True, text=True); print(r.stdout.strip())
+    if r.returncode: sys.exit(r.stderr[-800:])
+    sh('scp', '-q', f'{H}:{RX}/out/txiq.npz', out)
+def frames(npz=TMP):
+    d = np.load(npz); o = np.concatenate([[0], np.cumsum(d['lens'])]); return [d['bytes'][a:b].tobytes() for a, b in zip(o, o[1:])], int(d['per']), int(d['ns'])
+def play(t, fr, per, ns, secs): t.memory(fr); r = t.start(per, len(fr), len(fr[0]), len(fr[per-1]), secs, ns*13.6+60+2.05*per); alive(t); return r
+if __name__ == '__main__':
+    ns = int(_A[2]) if len(_A) > 2 else 380; secs = float(_A[1]); encode(_A[0], ns); fr, per, ns = frames()
+    def go():
+        with Stream() as t:
+            play(t, fr, per, ns, secs); t0 = time.time()
+            while t.status()['state'] == 1 and time.time()-t0 < secs*1.5+2: time.sleep(.2)
+            time.sleep(.05); s = t.status(); e = t.err(); t.stop(); print(f'sent {s["ppdus"]} transmissions of {ns*13.6/1000:.2f} ms in {time.time()-t0:.1f} s, errors {e[1]:#x}')
+    persist(go)

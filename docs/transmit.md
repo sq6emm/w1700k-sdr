@@ -336,7 +336,7 @@ status, and +0xfc08 (CTL_2) is a DC word, **Q [27:16], I [11:0], 12 bits each**.
 ## 320 MS/s through the MAC [measured, 2026-12-22, bench tools only]
 
 Wi-Fi 7 transmissions (EHT-320, 4096-QAM) whose payload is chosen so that their symbols approximate any waveform in 320 MHz: up to 5.3 ms each,
-~53 us apart, from a 320 MS/s I/Q file. Not raw samples: every 13.6 us starts with a 0.8 us repeat, each transmission with a Wi-Fi preamble, and the
+~1 ms apart (83 % of the time on air), without end, repeating up to 41 ms of a 320 MS/s I/Q file; fed by the WM (`firmware/stream/txa.h`). Not raw samples: every 13.6 us starts with a 0.8 us repeat, each transmission with a Wi-Fi preamble, pilots are in every symbol (newer work cancels the pilots and halves the repeat: `re/hunt/README.md`), and the
 encoding error is -10 to -15 dB. Tools, recipe and measurements: `re/eht320/README.md`. The payload comes from the driver's `TX_MEM` (host RAM).
 
 ## On the page

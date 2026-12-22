@@ -1,0 +1,65 @@
+--- a/firmware/stream/txa.h
++++ b/firmware/stream/txa.h
+@@ -15,6 +15,9 @@
+  * TIDs, so a PPDU always starts at its first frame. Without it, one PPDU cut short (the MAC falls
+  * back to 20 MHz when it takes the other channels for busy) shifts all that follow [measured].
+  *
++ * UNTESTED: QUEUE [15:12] is added to the station, and [23] to the queue, of every other PPDU, so that the MAC can
++ * finish one PPDU's frames while another station's or queue's goes out; [31] sets the TXD's NO_ACK.
++ *
+  * A step does one frame at most: it takes the page asked for in the step before, fills it, queues
+  * it, and asks for the next. It runs only while the guard's transmit refusals are lifted, and
+  * queues FRAMES frames at most. Opening and closing the transmitter (ARB_SCR) is the host's.
+@@ -37,7 +40,7 @@
+ #define TXA_PAGE(fid)		(0xa0000000u | (fid) << 15)
+ 
+ struct txa {
+-	uint32_t on, poll, frames, slots, per, len, len_last, lead, lead_len, wcid, queue, keep;
++	uint32_t on, poll, frames, slots, per, len, len_last, lead, lead_len, wcid, queue, keep, wcid2, queue2, noack;
+ 	uint32_t n, slot, idx, asked, low, full, pace, last, tid, odd;
+ 	uint32_t dma[4];
+ };
+@@ -65,6 +68,9 @@
+ 	a->wcid = v & 0xfffu;
+ 	a->queue = v >> 16 & 0x7fu;
+ 	a->tid = v >> 24 & 7u;
++	a->wcid2 = (a->wcid + (v >> 12 & 0xfu)) & 0xfffu;
++	a->queue2 = (a->queue + (v >> 23 & 1u)) & 0x7fu;
++	a->noack = v >> 31;
+ 	a->keep = txs_rd(MT7996_PROBE_TXA_KEEP);
+ 	for (k = 0; k < 4u; k++)
+ 		a->dma[k] = txs_rd(MT7996_PROBE_TXA_DMA(k));
+@@ -95,7 +101,7 @@
+ 
+ static void __attribute__((noinline, unused)) txa_run(struct txa *a)
+ {
+-	uint32_t fid, page, len, sn, at, v;
++	uint32_t fid, page, len, sn, at, v, queue, wcid;
+ 
+ 	if (!(++a->poll & 255u)) {
+ 		if (txs_rd(MT7996_PROBE_TXA_CTL) != MT7996_PROBE_TXA_RUN_MAGIC || !txs_lifted()) {
+@@ -150,10 +156,12 @@
+ 		sn = a->lead + a->idx;
+ 	}
+ 	page = TXA_PAGE(fid);
+-	txs_wr(page + 0x00u, a->queue << 25 | (len + 32u));
+-	txs_wr(page + 0x04u, 0x040da000u | a->wcid | (a->odd ? a->tid << 21 : 0u));
++	queue = a->odd ? a->queue2 : a->queue;
++	wcid = a->odd ? a->wcid2 : a->wcid;
++	txs_wr(page + 0x00u, queue << 25 | (len + 32u));
++	txs_wr(page + 0x04u, 0x040da000u | wcid | (a->odd ? a->tid << 21 : 0u));
+ 	txs_wr(page + 0x08u, 0x28u);
+-	txs_wr(page + 0x0cu, 0xc0000800u | sn << 16);	/* our number, one attempt */
++	txs_wr(page + 0x0cu, 0xc0000800u | a->noack | sn << 16);	/* our number, one attempt */
+ 	txs_wr(page + 0x10u, 1u);
+ 	txs_wr(page + 0x14u, 0u);
+ 	txs_wr(page + 0x18u, 0x1cu);
+@@ -164,7 +172,7 @@
+ 	txs_wr(page + 0x2cu, 0x8000u | len);		/* the only buffer, in the host's memory */
+ 	txs_fence();
+ 	txs_wr(TXA_EN_QUEUE_1, fid << 16 | fid);
+-	txs_wr(TXA_EN_QUEUE_0, 0x8001a000u | a->queue << 24 | a->wcid);
++	txs_wr(TXA_EN_QUEUE_0, 0x8001a000u | queue << 24 | wcid);
+ 	a->asked = 0;
+ 	a->last = rdcycle();
+ 	if (a->n >= a->lead) {

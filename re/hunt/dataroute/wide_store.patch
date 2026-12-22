@@ -1,0 +1,45 @@
+--- a/firmware/dsp/occ_layout.h	2026-12-22 19:43:32.690554360 +0100
++++ b/firmware/dsp/occ_layout.h	2026-12-22 19:43:32.712142603 +0100
+@@ -79,6 +79,9 @@
+ 					 * word (BENCH_ADDR, BN +0xfc08: Q [27:16], I [11:0], 12 bits
+ 					 * each): a write a sample, the slots' signed bytes times 16;
+ 					 * slots as OCC_BENCH_STREAM, a sample every BENCH_VALUE2 cycles */
++#define OCC_BENCH_WIDE	8		/* BENCH_COUNT stores of VALUE (4, 8, 16) bytes, the words at OCC_SAMPLE_AT, from
++					 * BENCH_ADDR on, wrapping every VALUE2 bytes (a power of two, at most 128); the
++					 * vendor DSP image uses the 16-byte store on chain +0xd614 */
+ #define OCC_TXS_SEL	0x0014		/* 8 words for +0x250: bank 0's steps 0..3, bank 1's */
+ #define OCC_TXS_BANK	0x0034		/* the core's own addresses of bank 0's and bank 1's I words */
+ /* The transmit stream's words (txs.h writes FILLED, the player PLAYED) and its ring. */
+--- a/firmware/dsp/occ.c	2026-12-22 19:43:32.690420127 +0100
++++ b/firmware/dsp/occ.c	2026-12-22 19:43:32.712289491 +0100
+@@ -595,6 +595,30 @@
+ 		W(OCC_BENCH_MISMATCH) = bad;
+ 		return;
+ 	}
++	if (mode == OCC_BENCH_WIDE) {
++		const volatile uint32_t *src = (const volatile uint32_t *)(DTCM + OCC_SAMPLE_AT);
++		uint32_t base = W(OCC_BENCH_ADDR), wrap = vb - 1u, off = 0;
++
++		if ((va != 4u && va != 8u && va != 16u) || !vb || vb > 128u || (vb & wrap) || base & 15u)
++			return;
++		t0 = cycles();
++		for (uint32_t i = 0; i < n; i++) {
++			register uint32_t r0 __asm__("t3") = src[off / 4u], r1 __asm__("t4") = src[off / 4u + 1u];
++			register uint32_t r2 __asm__("t5") = src[off / 4u + 2u], r3 __asm__("t6") = src[off / 4u + 3u];
++			uint32_t to = base + off;
++
++			if (va == 16u)
++				__asm__ volatile(".insn s 0x2b, 2, t3, 0(%0)" :: "r"(to), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
++			else if (va == 8u)
++				__asm__ volatile(".insn s 0x2b, 0, t3, 0(%0)" :: "r"(to), "r"(r0), "r"(r1) : "memory");
++			else
++				__asm__ volatile("sw t3, 0(%0)" :: "r"(to), "r"(r0) : "memory");
++			off = (off + va) & wrap;
++		}
++		W(OCC_CYCLES) = cycles() - t0;
++		W(OCC_BENCH_MISMATCH) = 0;
++		return;
++	}
+ 	u0 = US_COUNTER;
+ 	t0 = cycles();
+ 	if (mode == OCC_BENCH_READ)

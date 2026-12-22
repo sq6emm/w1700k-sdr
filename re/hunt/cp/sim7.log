@@ -1,0 +1,13 @@
+EHT/HE 0.8 us of 13.6        CP share   5.9 %: body-copy   -9.3  LS  -12.3 dB
+EHT hypothetical 0.4 us      CP share   3.0 %: body-copy  -12.2  LS  -15.2 dB
+EHT/HE 1.6                   CP share  11.1 %: body-copy   -6.5  LS   -9.5 dB
+EHT/HE 3.2                   CP share  20.0 %: body-copy   -4.0  LS   -7.0 dB
+HT/VHT 0.4 of 3.6            CP share  11.1 %: body-copy   -6.5  LS   -9.5 dB
+HT/VHT/legacy 0.8 of 4.0     CP share  20.0 %: body-copy   -4.0  LS   -7.0 dB
+no CP                        CP share   0.0 %: body-copy -300.0  LS -300.0 dB
+copy of the body (w=0)             total   -9.0 dB | error inside +-2.5 MHz   -9.6, +-2.5..10 MHz  -18.8, beyond 10 MHz  -28.0 | step at joins (x normal): symbol start   51, CP end   51, tail start    1
+CP right, tail sacrificed (w=1)    total   -9.0 dB | error inside +-2.5 MHz   -9.6, +-2.5..10 MHz  -18.8, beyond 10 MHz  -28.0 | step at joins (x normal): symbol start   51, CP end    1, tail start   51
+least squares (w=1/2)              total  -12.0 dB | error inside +-2.5 MHz  -12.5, +-2.5..10 MHz  -22.7, beyond 10 MHz  -32.2 | step at joins (x normal): symbol start   26, CP end   25, tail start   26
+linear crossfade 0->1              total  -10.8 dB | error inside +-2.5 MHz  -11.3, +-2.5..10 MHz  -20.9, beyond 10 MHz  -31.0 | step at joins (x normal): symbol start   51, CP end    1, tail start    1
+linear crossfade 1->0              total  -10.8 dB | error inside +-2.5 MHz  -11.5, +-2.5..10 MHz  -19.4, beyond 10 MHz  -28.0 | step at joins (x normal): symbol start    1, CP end   51, tail start   51
+raised-cosine 0->1->0 (hann)       total  -10.3 dB | error inside +-2.5 MHz  -11.2, +-2.5..10 MHz  -18.1, beyond 10 MHz  -28.0 | step at joins (x normal): symbol start   51, CP end   51, tail start    1

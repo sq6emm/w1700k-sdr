@@ -1,0 +1,31 @@
+{"ok": true}
+{"ok": true}
+
+== wide
+core 0 True ['0x7', '0x0', '0x3143434f', '0x3143434f', '0x1', '0x0']
+table is writable: True
+ 4 bytes: 36.0 cycles a store, 17.8 M words/s; words right 32/32
+ 8 bytes: 72.0 cycles a store, 17.8 M words/s; words right 32/32
+16 bytes: 144.0 cycles a store, 17.8 M words/s; words right 32/32
+restored True
+== dma dtcm
+  255 x 128 B -> 0x8620d000 bt None: 59 us, tx/rx didx 255/255, irq 0x0 (before 0x0), done True
+  right True 138 M words/s
+== dma one
+  1 x 64 B -> 0x8301a000 bt None: 2 us, tx/rx didx 1/1, irq 0x0 (before 0x0), done True
+  words right 16 /16, next 16 still zero True ['0x46800e1', '0x25f0158', '0x60193', '0x6ce01ca', '0x4b50005', '0x37d007c', '0x12400b7', '0x7ec00ee']
+== dma rate
+  255 x 128 B -> 0x8301a000 bt None: 695 us, tx/rx didx 255/255, irq 0x0 (before 0x0), done True
+  11.7 M words/s, right 32/32
+  255 x 128 B -> 0x8301a000 bt 0: 747 us, tx/rx didx 255/255, irq 0x0 (before 0x0), done True
+  10.9 M words/s, right 32/32
+  255 x 128 B -> 0x8301a000 bt 1: 710 us, tx/rx didx 255/255, irq 0x0 (before 0x0), done True
+  11.5 M words/s, right 32/32
+  255 x 128 B -> 0x8301a000 bt 2: 694 us, tx/rx didx 255/255, irq 0x0 (before 0x0), done True
+  11.8 M words/s, right 32/32
+  255 x 128 B -> 0x8301a000 bt 3: 695 us, tx/rx didx 255/255, irq 0x0 (before 0x0), done True
+  11.7 M words/s, right 32/32
+{"ok": true}
+{"ok": true}
+f8d08c263d1cc2b39be1b1bee626a6e2e19e8ba614b8de3fdfe8560ef37295f2  /usr/share/w1700k/firmware/w1700k_dsp.bin
+rc=0

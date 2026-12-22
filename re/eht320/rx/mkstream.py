@@ -1,4 +1,4 @@
-"""mkstream.py MCS NSYM NAME [RETRY]: test waveforms -> out/st_NAME.npz (frames for ampcap.py / fresh.py, and the wanted waveform). NAME: qpsk | sweep | text | noise"""
+"""mkstream.py MCS NSYM NAME [RETRY [SN0]]: test waveforms -> out/st_NAME.npz (frames for ampcap.py / fresh.py, and the wanted waveform). NAME: qpsk | sweep | text | noise"""
 import sys, time, numpy as np
 sys.path.insert(0, 'model')
 import eht_tx_fixed as E, eht_stream as S
@@ -17,5 +17,5 @@ elif name == 'text':
 else: x = filt(r.normal(size=N)+1j*r.normal(size=N), lambda f: abs(f) < 155e6)
 hdr = bytes(np.load('vec/vec_fbufev_uc996.npz')['psdu_wo_fcs'][:26])
 if __name__ == '__main__':
-    t0 = time.time(); z = S.from_waveform(x, ns, p, hdr, q=q, retry=retry); fr = z['frames']; print(f'{name}: MCS{mcs}, {ns} symbols = {ns*13.6:.0f} us, {len(fr)} frames, {len(z["psdu"])} B; data tones NMSE {z["nmse_db"]:.1f} dB, inconsistent {z["bad"]}, {time.time()-t0:.0f} s', flush=True)
+    t0 = time.time(); z = S.from_waveform(x, ns, p, hdr, q=q, retry=retry, sn0=int(sys.argv[5]) if len(sys.argv) > 5 else 0); fr = z['frames']; print(f'{name}: MCS{mcs}, {ns} symbols = {ns*13.6:.0f} us, {len(fr)} frames, {len(z["psdu"])} B; data tones NMSE {z["nmse_db"]:.1f} dB, inconsistent {z["bad"]}, {time.time()-t0:.0f} s', flush=True)
     np.savez(f'out/st_{name}.npz', lens=[len(f) for f in fr], bytes=np.frombuffer(b''.join(fr), np.uint8), x=x.astype(np.complex64), psdulen=len(z['psdu']), mcs=mcs, ns=ns)

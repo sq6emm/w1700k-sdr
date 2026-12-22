@@ -1,0 +1,48 @@
+CP ONLY (ideal tones); third number: hardware tone plan, pilots and nulls included
+noise 306 MHz                                        body-copy    -9.3  LS   -12.3  LS+pilots/nulls   -9.5
+noise 100 MHz                                        body-copy    -9.3  LS   -12.3
+noise 10 MHz                                         body-copy    -9.6  LS   -12.6
+noise 1 MHz                                          body-copy    -8.7  LS   -11.8
+noise 0.2 MHz                                        body-copy   -10.8  LS   -13.8
+any waveform of period 12.8 us                       body-copy  -300.0  LS  -300.0  LS+pilots/nulls  -13.0
+period 3.2 us                                        body-copy  -300.0  LS  -299.5  LS+pilots/nulls  -12.5
+any waveform of period 13.6 us                       body-copy    -9.3  LS   -12.3  LS+pilots/nulls   -9.6
+period 15.6 us (off)                                 body-copy    -9.3  LS   -12.3  LS+pilots/nulls   -9.4
+2047-chip code, period 12.8 us (159.9 Mchip/s)       body-copy  -300.0  LS  -300.0  LS+pilots/nulls  -12.2
+2047-chip code at 160 Mchip/s                        body-copy    -9.3  LS   -12.3  LS+pilots/nulls   -9.4
+CW: offset from the 78.125 kHz grid (tones)
+CW offset 0                                          body-copy  -252.1  LS  -255.1
+CW offset 0.02                                       body-copy   -30.3  LS   -33.3
+CW offset 0.05                                       body-copy   -22.4  LS   -25.4
+CW offset 0.1                                        body-copy   -16.5  LS   -19.5
+CW offset 0.2                                        body-copy   -10.9  LS   -13.9
+CW offset 0.3                                        body-copy    -8.1  LS   -11.1
+CW offset 0.5                                        body-copy    -6.3  LS    -9.3
+grid 1/13.6 us: tones k*73.53 kHz, k = 16 x 100, 100 consecutive k
+CW on 1/13.6 us, k=1601                              body-copy   -11.9  LS   -14.9
+3000 tones on 1/13.6 us                              body-copy    -9.1  LS   -12.1  LS+pilots/nulls   -9.4
+241 tones on 1.25 MHz                                body-copy  -300.0  LS  -294.0  LS+pilots/nulls  -11.7
+linear chirps: slope in tones per symbol (78.125 kHz / 13.6 us = 5.745 GHz/s); best and worst start frequency, LS over 48 symbols, theory
+m=    0.25 slope       1.4 MHz/ms  best  -12.3 worst  -12.3  theory best  -46.8
+m=    0.50 slope       2.9 MHz/ms  best  -12.3 worst  -12.3  theory best  -40.8
+m=    1.00 slope       5.7 MHz/ms  best  -34.8 worst   -9.3  theory best  -34.8
+m=    2.00 slope      11.5 MHz/ms  best  -28.8 worst   -9.3  theory best  -28.8
+m=    3.00 slope      17.2 MHz/ms  best  -25.3 worst   -9.4  theory best  -25.3
+m=    5.00 slope      28.7 MHz/ms  best  -21.0 worst   -9.6  theory best  -21.0
+m=    8.00 slope      46.0 MHz/ms  best  -17.2 worst  -10.1  theory best  -17.2
+m=   10.00 slope      57.4 MHz/ms  best  -15.5 worst  -10.5  theory best  -15.5
+m=   15.00 slope      86.2 MHz/ms  best  -12.9 worst  -11.8  theory best  -12.9
+m=   17.00 slope      97.7 MHz/ms  best  -12.3 worst  -12.3  theory best  -12.3
+m=   20.00 slope     114.9 MHz/ms  best  -13.0 worst  -11.7  theory best  -13.0
+m=   34.00 slope     195.3 MHz/ms  best  -12.3 worst  -12.3  theory best  -12.3
+m=  100.00 slope     574.5 MHz/ms  best  -12.4 worst  -12.2  theory best  -12.4
+m= 1000.00 slope    5744.5 MHz/ms  best  -12.3 worst  -12.3  theory best  -12.3
+m= 3000.00 slope   17233.5 MHz/ms  best  -12.3 worst  -12.3  theory best  -12.3
+m= 4352.00 slope   25000.1 MHz/ms  best -191.8 worst   -9.3  theory best  -12.3
+m= 2176.00 slope   12500.0 MHz/ms  best  -12.3 worst  -12.3  theory best  -12.3
+m=13056.00 slope   75000.2 MHz/ms  best -182.6 worst   -9.3  theory best  -12.3
+own OFDM
+OFDM 4096+256 aligned (own data)                     body-copy  -300.0  LS  -300.0  LS+pilots/nulls  -12.7
+OFDM 2048+144                                        body-copy    -9.3  LS   -12.3  LS+pilots/nulls   -9.5
+OFDM 4096+288 (LTE-like CP)                          body-copy    -9.7  LS   -12.7  LS+pilots/nulls   -9.8
+single carrier 320 MBd, 0.8 us CP per 4096 (SC-FDE)  body-copy  -300.0  LS  -300.0  LS+pilots/nulls  -12.4

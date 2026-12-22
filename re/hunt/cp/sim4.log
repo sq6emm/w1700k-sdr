@@ -1,0 +1,33 @@
+gi08 MATCH lsb refl True 0xff 0xff
+gi08 decoded crc byte 0xf9
+bcast MATCH lsb refl True 0xff 0xff
+bcast decoded crc byte 0x88
+gen.py style crc for len 1000: 0x80
+A body-copy: encoder -14.3 dB, alone -6.7 dB, residual power -6.7
+   B half symbol                     : ideal points  -12.7 | encoded  -11.3 dB (encoder -9.8); B power -8.5 dB rel. A
+   B half symbol, LO +5 tones        : ideal points  -16.2 | encoded  -12.3 dB (encoder -10.7); B power -8.0 dB rel. A
+   B 0.8 us                          : ideal points   -9.0 | encoded   -8.0 dB (encoder -2.2); B power -12.5 dB rel. A
+   B 1.6 us, LO +5                   : ideal points  -16.2 | encoded  -11.4 dB (encoder -9.0); B power -8.4 dB rel. A
+   B 3.4 us                          : ideal points  -12.1 | encoded  -10.8 dB (encoder -8.3); B power -8.8 dB rel. A
+   B no delay (2 streams, one PPDU)  : ideal points   -8.8 | encoded   -6.9 dB (encoder 2.5); B power -18.5 dB rel. A
+   B no delay, LO +5                 : ideal points  -11.3 | encoded   -9.1 dB (encoder -6.3); B power -10.3 dB rel. A
+A least squares: encoder -14.3 dB, alone -7.7 dB, residual power -7.7
+   B half symbol                     : ideal points  -12.6 | encoded  -11.3 dB (encoder -8.2); B power -10.2 dB rel. A
+   B half symbol, LO +5 tones        : ideal points  -16.5 | encoded  -12.6 dB (encoder -9.6); B power -9.5 dB rel. A
+   B 0.8 us                          : ideal points  -10.3 | encoded   -8.9 dB (encoder -2.2); B power -13.8 dB rel. A
+   B 1.6 us, LO +5                   : ideal points  -16.5 | encoded  -11.7 dB (encoder -7.7); B power -10.0 dB rel. A
+   B 3.4 us                          : ideal points  -12.0 | encoded  -10.8 dB (encoder -6.5); B power -10.7 dB rel. A
+   B no delay (2 streams, one PPDU)  : ideal points   -8.7 | encoded   -8.1 dB (encoder 21.9); B power -19.0 dB rel. A
+   B no delay, LO +5                 : ideal points  -11.4 | encoded   -9.3 dB (encoder -4.9); B power -12.9 dB rel. A
+tolerance (A least squares, half symbol, LO +5):
+ phase deg : [(0, -12.6), (1, -12.6), (2, -12.6), (5, -12.5), (10, -12.3), (15, -12.0), (20, -11.6), (30, -10.7), (45, -9.1), (60, -7.7), (90, -5.5)]
+ gain dB   : [(-6, -10.8), (-3, -11.9), (-2, -12.2), (-1, -12.5), (0, -12.6), (1, -12.4), (2, -12.0), (3, -11.3)]
+ timing ns : [(0, -12.6), (0.05, -12.6), (0.1, -12.5), (0.2, -12.5), (0.3, -12.3), (0.5, -11.9), (0.8, -11.1), (1, -10.5), (1.5, -8.9), (3.125, -5.6)]
+ freq Hz   : [(0, -12.6), (100, -12.5), (500, -12.0), (1000, -10.6), (2000, -7.7), (5000, -4.8)] (over 299 us)
+ filler of 8 MHz, perfect: -8.0 dB
+ filler of 16 MHz, perfect: -8.0 dB
+ filler of 200 MHz, perfect: -12.5 dB
+ unknown hardware error -12 dB on each: A alone -6.6, A+B -9.4
+ unknown hardware error -15 dB on each: A alone -7.1, A+B -10.7
+ unknown hardware error -20 dB on each: A alone -7.5, A+B -11.9
+ unknown hardware error -25 dB on each: A alone -7.7, A+B -12.3

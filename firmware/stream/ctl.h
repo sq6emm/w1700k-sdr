@@ -48,6 +48,7 @@
 #include "guard.h"
 #include "occ.h"
 #include "txs.h"
+#include "txa.h"
 #include "txp.h"
 #include "../radio/rfctl.h"
 
@@ -69,6 +70,7 @@ struct ctl {
 	struct occ occ;			/* occupancy beside the stream (occ.h), a step once in 1024 idle calls */
 	struct txp txp;			/* the transmit sample player (txp.h), every call */
 	struct txs txs;			/* the transmit stream into a DSP core (txs.h), every call */
+	struct txa txa;			/* the frame stream into the MAC (txa.h), every call */
 };
 #define CTL_SPI_SEMA	1u	/* waiting for the semaphore */
 #define CTL_SPI_BUSY	2u	/* started, the semaphore held */
@@ -441,6 +443,7 @@ static void ctl_step(struct ctl *c)
 
 	txp_step(&c->txp);
 	txs_step(&c->txs);
+	txa_step(&c->txa);
 	t0 = rdcycle();
 	if (!c->active) {
 		v = R32(MT7996_PROBE_CTL_REQ);
@@ -536,6 +539,7 @@ static void ctl_init(struct ctl *c)
 	occ_init(&c->occ);
 	txp_init(&c->txp);
 	txs_init(&c->txs);
+	txa_init(&c->txa);
 	if (R32(MT7996_PROBE_CTL_ACK) != c->req) {
 		R32(MT7996_PROBE_CTL_STATUS) = MT7996_PROBE_CTL_NOT_RUN;
 		asm volatile("fence" ::: "memory");

@@ -517,6 +517,34 @@
 #define MT7996_PROBE_TXS_DESC             0x0090ff00u
 
 /* ------------------------------------------------------------------------
+ * 0x0090f280: the frame stream (firmware/stream/txa.h): keeps the MAC's queue of one station
+ * filled with frames that lie in the host's transmit memory (driver TX_MEM), round and round.
+ * To start: every word below, then CTL = RUN. Anything else in CTL stops it. Refused (STATE
+ * REFUSED) unless the guard's transmit refusals are lifted. [ours]
+ * ------------------------------------------------------------------------ */
+#define MT7996_PROBE_TXA_BASE             0x0090f280u
+#define MT7996_PROBE_TXA_CTL              (MT7996_PROBE_TXA_BASE + 0x00u)
+#define   MT7996_PROBE_TXA_RUN_MAGIC      0x41505854u	/* 'TXPA' */
+#define MT7996_PROBE_TXA_STATE            (MT7996_PROBE_TXA_BASE + 0x04u)
+#define   MT7996_PROBE_TXA_ST_OFF         0u
+#define   MT7996_PROBE_TXA_ST_RUNNING     1u
+#define   MT7996_PROBE_TXA_ST_DONE        2u	/* FRAMES queued */
+#define   MT7996_PROBE_TXA_ST_REFUSED     3u
+#define   MT7996_PROBE_TXA_ST_NO_PAGE     4u	/* the PLE gave no page though it counted some free */
+#define MT7996_PROBE_TXA_FRAMES           (MT7996_PROBE_TXA_BASE + 0x08u)	/* frames to queue in all, the lead-in too; may be raised while it runs */
+#define MT7996_PROBE_TXA_SLOTS            (MT7996_PROBE_TXA_BASE + 0x0cu)	/* 4 KiB slots used, 1..4096, a multiple of PER */
+#define MT7996_PROBE_TXA_PER              (MT7996_PROBE_TXA_BASE + 0x10u)	/* frames a PPDU, 1..512 */
+#define MT7996_PROBE_TXA_LENS             (MT7996_PROBE_TXA_BASE + 0x14u)	/* bytes of a frame [15:0], of a PPDU's last [31:16] */
+#define MT7996_PROBE_TXA_LEAD             (MT7996_PROBE_TXA_BASE + 0x18u)	/* throwaway frames first [15:0], their bytes [31:16] */
+#define MT7996_PROBE_TXA_QUEUE            (MT7996_PROBE_TXA_BASE + 0x1cu)	/* the station's index [11:0], the queue [22:16], every other PPDU's TID [26:24] */
+#define MT7996_PROBE_TXA_KEEP             (MT7996_PROBE_TXA_BASE + 0x20u)	/* PLE pages left free */
+#define MT7996_PROBE_TXA_QUEUED           (MT7996_PROBE_TXA_BASE + 0x24u)	/* firmware: frames queued, ever */
+#define MT7996_PROBE_TXA_LOW              (MT7996_PROBE_TXA_BASE + 0x28u)	/* firmware: the most PLE pages seen free once filled */
+#define MT7996_PROBE_TXA_PACE             (MT7996_PROBE_TXA_BASE + 0x2cu)	/* 720 MHz cycles from one frame to the next, at least; may be changed while it runs */
+#define MT7996_PROBE_TXA_DMA(n)           (MT7996_PROBE_TXA_BASE + 0x30u + 4u * (n))	/* bus address of slots 1024 n.. */
+#define MT7996_PROBE_TXA_END              (MT7996_PROBE_TXA_BASE + 0x40u)
+
+/* ------------------------------------------------------------------------
  * WA blob slots (WA ILM tail; MCU and WA see the same addresses)
  * ------------------------------------------------------------------------ */
 #define MT7996_PROBE_WA_FIRST             0x1001a400u	/* vendor WA code ends 0x1001a0d0 */

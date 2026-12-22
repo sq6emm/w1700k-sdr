@@ -22,6 +22,7 @@ class S:
         s.wr([(int(k, 16), int(v, 16)) for k, v in regs.items()]); s.wr([(X.TXFD7, 0x5d000), (X.TXFD7, 0x15d000)])
         s.lw = [int(v, 16) for v in R['lwtbl_wcid3_eht320']]; s.uw = [int(v, 16) for v in R['uwtbl_wcid3_eht320']]
         s.lw[4] = 0x78000004; s.lw[5] = 0x0040081f; s.tables(); s.wr([(0x830e3170+4*i, 0xffffffff) for i in range(4)])
+        s.wr([(0x8328fd00, s.rd(0x8328fd00) & 0x7fffffff)])          # TSSI_PKT_MODE off: its loop, averaging 8 packets, muted every other 8 PPDUs
         s.wr([(0x8328c070, s.rd(0x8328c070) | 2), (0x8328c070, 1)])
         s.buf = 0xe0100000
         for k in range(N):                               # the frames once, in CRAM
