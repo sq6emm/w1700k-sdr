@@ -57,6 +57,15 @@ def main():
         regs = dict(R['regs_common']); regs.update({'830ee008': '00000090', '83281000': 'a4000000'}); regs.update(dict(keep))
     if os.environ.get('PHYALL'):
         regs.update(R['regs_phy320_optional'])
+    if os.environ.get('PWRTAB'):                     # shift the TMAC per-rate power table (signed bytes, 0x7f = no limit)
+        sh = int(os.environ['PWRTAB'])
+        for k in list(regs):
+            if 0x830e4140 <= int(k, 16) < 0x830e42e4:
+                by = [((x + 128) % 256) - 128 for x in int(regs[k], 16).to_bytes(4, 'little')]
+                regs[k] = bytes((x if x == 0x7f else max(-128, min(126, x + sh))) & 0xff for x in by)[::-1].hex()
+    if os.environ.get('GAINMAN'):                    # RFINTF TX_GAIN_MAN on every chain: enable | code << 20
+        for ch in range(4):
+            regs[f'{0x83207250 + (ch << 16):08x}'] = f'{1 << 27 | (int(os.environ["GAINMAN"], 0) & 0x7f) << 20:08x}'
     if not eht:
         regs['830ee008'] = '00000080'
     pats = [int(v) for v in a.pattern.split(',')] if a.pattern else []
@@ -69,6 +78,11 @@ def main():
         w.run([rf.w32(TXFD7, a.seed << 12), rf.w32(TXFD7, a.seed << 12 | 1 << 20)])
         w.run([rf.w32(WDUCR, 0)] + [rf.w32(0x820d8000 | W << 8 | d << 2, v) for d, v in enumerate(lw)])
         w.run([rf.w32(UWDUCR, 0)] + [rf.w32(0x820c6000 | W << 6 | d << 2, v) for d, v in enumerate(uw)])
+        if os.environ.get('MACTXLIM'):                   # PLE MACTX_LENGTH_LIMIT, 32-bit words a frame, two halves (reset 0x400 = 4096 B)
+            v_ = int(os.environ['MACTXLIM'], 0); w.run([rf.w32(P + 0xbc, v_ << 16 | v_)]); print(f'MACTX_LENGTH_LIMIT {r(P + 0xbc):08x}')
+        if os.environ.get('PREWR'):                      # extra register writes before the TX: ADDR=VAL,... (hex)
+            pw = [tuple(int(x, 16) for x in kv.split('=')) for kv in os.environ['PREWR'].split(',')]
+            w.run([rf.w32(x, v) for x, v in pw]); print('PREWR', ' '.join(f'{x:08x}:{v:08x}' for (x, _), v in zip(pw, w.run([rf.r32(x) for x, _ in pw]))))
         arb = r(ARB)
         c070 = r(0x8328c070)
         w.run([rf.w32(0x8328c070, c070 | 2), rf.w32(0x8328c070, 1)])
@@ -84,7 +98,10 @@ def main():
             v = [sum((0x80 | (b + 4 * h + i)) << 8 * i for i in range(4)) for h in range(2)]
             w.run([rf.w32(0x830ed090, v[0]), rf.w32(0x830ed094, v[1]), rf.r32(0x830ed0a0), rf.r32(0x830ed0a4), rf.r32(0x830ed0a8), rf.r32(0x830ed0ac)])
 
-        def load(frame):
+        QAC = os.environ.get('QSEL', 'altx').startswith('ac')     # acN: the station's own queue N (0..15) instead of band 2's ALTX
+        QN = int(os.environ['QSEL'][2:]) if QAC else 0
+
+        def load(frame, sn=0):
             """the frame into a PLE buffer with its TXD; returns the fid"""
             txd = [int(v, 16) for v in R['txd']]
             txd[0] = (txd[0] & ~0xffff) | (len(frame) + 32)
@@ -113,7 +130,10 @@ def main():
             base = 0xa0000000 | (fid * int(os.environ.get('PAGEMUL', '1'))) << 15
             if os.environ.get('CTTXP'):
                 # stock-TM layout: CT TXD + hardware TXP whose buf0 points at the frame bytes
-                txd[0] = 0x20000000 | (len(frame) + 32)
+                txd[0] = (QN << 25 if QAC else 0x20000000) | (len(frame) + 32)
+                txd[3] = (txd[3] & ~0x0fff0000) | (sn & 0xfff) << 16
+                for kv in filter(None, os.environ.get('TXDOVR', '').split(',')):   # TXD word overrides: DW=hex
+                    txd[int(kv.split('=')[0])] = int(kv.split('=')[1], 16)
                 txd[7] = int(os.environ.get('DW7', '0x1fff0000'), 0)
                 off = int(os.environ.get('FOFF', '64'))          # where the frame bytes sit in the buffer
                 buf = base + off
@@ -131,17 +151,21 @@ def main():
                             w.run([rf.r32(ev + k + 64 * i) for i in range(128)])
                 # hardware TXP: msdu_id[4] then {buf0, len0|len1<<16, buf1} pairs; lengths are 12 bits,
                 # so a long frame goes in pieces of 4032 B, LAST|MSDU_LAST on the final one
-                CH = int(os.environ.get('TXPCH', '4032'))
+                CH = int(os.environ.get('TXPCH', '4092'))
                 segs = [(buf + o, min(CH, len(frame) - o)) for o in range(0, len(frame), CH)]
                 assert len(segs) <= 4, 'frame too long for 4 TXP buffers'
                 lens = [l | (0xc000 if k == len(segs) - 1 else 0) for k, (_, l) in enumerate(segs)] + [0] * 4
                 bufs = [a for a, _ in segs] + [0] * 4
-                if os.environ.get('TXPFMT', 'pairs') == 'pairs':
-                    # connac3 MAC TXP: token|valid, TID, then {buf, len[11:0]|addr_h[13:12]|last[15:14]} per buffer
-                    assert len(segs) <= 3
-                    txp = [0x0000ff01, 0] + sum(([bufs[k], lens[k]] for k in range(3)), [])
-                else:
-                    txp = [0x0000ff01, 0, bufs[0], lens[0] | lens[1] << 16, bufs[1], bufs[2], lens[2] | lens[3] << 16, bufs[3]]
+                ml = os.environ.get('TXPML')             # each buffer its own MSDU: 1 = bit 14 on each + bit 15 last, 2 = bit 15 on each
+                if ml:
+                    lens = [(l | (0x4000 if ml == '1' else 0x8000)) if l else 0 for l in lens]
+                ids = [0xff01 + k if k < (len(segs) if ml else 1) else 0 for k in range(4)]
+                head = [ids[0] | ids[1] << 16, ids[2] | ids[3] << 16]
+                if os.environ.get('TXPFMT', 'words') == 'pairs':
+                    assert len(segs) <= 3                # wrong for more than one buffer: hangs MACTX
+                    txp = head + sum(([bufs[k], lens[k]] for k in range(3)), [])
+                else:                                    # struct mt76_connac_hw_txp: {buf0, len0 | len1 << 16, buf1} x 2
+                    txp = head + [bufs[0], lens[0] | lens[1] << 16, bufs[1], bufs[2], lens[2] | lens[3] << 16, bufs[3]]
                 words = txd + txp + ([0] * ((off - 64) // 4) + fw if fw else [])
             else:
                 words = txd + list(struct.unpack(f'<{len(body) // 4}I', body))
@@ -149,10 +173,20 @@ def main():
                 w.run([rf.w32(base + 4 * (i + j), v) for j, v in enumerate(words[i:i + 32])])
             return fid
 
+        def flush_ac0():
+            """TX must be off: the station's AC0 list goes to the free queue"""
+            r_ = w.run([rf.w32(P + 0x3e0, 0x80220000 | QN << 24 | W), rf.delay(5), rf.r32(P + 0x3e8), rf.r32(P + 0x3ec)])
+            n_ = r_[3] & 0x1fff
+            if n_:
+                h_, t_ = r_[2] & 0x1fff, r_[2] >> 16 & 0x1fff
+                w.run([rf.w32(P + 0x334, t_ << 16 | h_), rf.w32(P + 0x338, 0x7f00c000), rf.w32(P + 0x340, 0x1fff),
+                       rf.w32(P + 0x330, 0x8093a000 | QN << 24 | W), rf.delay(200)])
+                print(f'flushed {n_} AC0 frames, empty map now {r(P + 0x600):08x}')
+
         def enqueue(fid):
             kick = [rf.w32(0x830e3160, 0), rf.w32(0x830e3160, int(os.environ['KICK'], 0))] if os.environ.get('KICK') else []
             end = fid if os.environ.get('ENQ1', 'single') == 'single' else 0x1fff
-            return [rf.w32(P + 0x324, end << 16 | fid), rf.w32(P + 0x320, 0x9c01afff)] + kick
+            return [rf.w32(P + 0x324, end << 16 | fid), rf.w32(P + 0x320, 0x8001a000 | QN << 24 | W if QAC else 0x9c01afff)] + kick
 
         def place(p):
             return [rf.w32(BN_MODE, 0xa4000000 | p << 20), rf.w32(TFCR0, 0x1280ffe0 | p << 16)]
@@ -187,6 +221,27 @@ def main():
                     w.run((place(p) if p is not None and p >= 0 else []) + ([] if p is not None and p < 0 else enqueue(fid)))
                     time.sleep(a.dt if pats else 0)
                 time.sleep(0.05)
+            elif os.environ.get('AMPDU'):
+                w.run([rf.rmw32(ARB, 1 << 8, 1 << 8), rf.delay(300)]); flush_ac0()
+                # several MPDUs, consecutive sequence numbers, queued with TX off so the MAC finds them together.
+                # AMPDU=N copies of the default frame, or AMPDU=body1,body2,...
+                v_ = os.environ['AMPDU']; bl = [None] * int(v_) if v_.isdigit() else v_.split(',')
+                fids = []
+                for k, bf in enumerate(bl):
+                    if bf: os.environ['BODYFILE'] = bf
+                    fids.append(load(frame_bytes(seq=k), k))
+                for fid in fids:
+                    w.run(enqueue(fid) + [rf.delay(20)])
+                if os.environ.get('SNAP_US'):            # TXV after each short step of the first transmissions
+                    ops = [rf.rmw32(ARB, 1 << 8, 0)]; n_ = int(os.environ.get('SNAPN', '16'))
+                    for _ in range(n_):
+                        ops += [rf.delay(int(os.environ['SNAP_US'])), rf.r32(0x8328c084), rf.r32(0x8328a858), rf.r32(0x8328a830)]
+                    v_ = w.run(ops)[1:]
+                    print('SNAP', ' '.join(f'{v_[4*k+1] & 0xffff}:{v_[4*k+2] & 0xfffff}' for k in range(n_)))
+                w.run([rf.rmw32(ARB, 1 << 8, 0)])
+                print('SENDING', flush=True)
+                time.sleep(a.seconds)
+                print('AC0 empty', f'{r(P + 0x600):08x}', 'PLE qempty', f'{r(P + 0x360):08x}')
             elif os.environ.get('BODYSEQ'):
                 # one continuous unicast stream per body, in order; the parent grabs after each
                 # 'SENDING k' and answers with a line on stdin, then the queue is flushed for the next
@@ -217,12 +272,17 @@ def main():
             txv = w.run([rf.r32(a) for a in range(0x8328a830, 0x8328a860, 4)])
             # leave nothing behind: TX stays off, the ALTX list goes to the free queue
             w.run(place(PRIM) + [rf.w32(0x8328c070, c070)])
+            if QAC:
+                w.run([rf.delay(3000)]); flush_ac0()
             r_ = w.run([rf.w32(P + 0x3e0, 0x9c220fff), rf.delay(5), rf.r32(P + 0x3e8), rf.r32(P + 0x3ec)])
             if r_[3] & 0x1fff:
                 h_, t_ = r_[2] & 0x1fff, r_[2] >> 16 & 0x1fff
                 w.run([rf.w32(P + 0x334, t_ << 16 | h_), rf.w32(P + 0x338, 0x7f00c000), rf.w32(P + 0x340, 0x1fff),
                        rf.w32(P + 0x330, 0x9c93a000 | 0xfff), rf.delay(200)])
                 print(f'flushed {r_[3] & 0x1fff} queued frames')
+        if os.environ.get('POSTRD'):                     # registers to print afterwards (hex, comma separated)
+            pa = [int(x, 16) for x in os.environ['POSTRD'].split(',')]
+            print('POST', ' '.join(f'{x & 0xfffff:05x}:{v:08x}' for x, v in zip(pa, w.run([rf.r32(x) for x in pa]))))
         q = w.run([rf.r32(a) for a in (0x820c0360, 0x820c03a0, 0x830ed020, 0x820c0304, 0x820c0308)])
         if os.environ.get('CABT'):
             t = w.run([rf.r32(a) for a in (0x830ed0a0, 0x830ed0a4, 0x830ed0a8, 0x830ed0ac)])

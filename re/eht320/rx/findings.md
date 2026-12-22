@@ -241,3 +241,10 @@ These show power spikes at 34-37 µs and 62-66 µs and do not decode, although t
   - **Data symbols: 0, 36 and 9 rail samples** out of about 1.3 M data samples per capture.
 - **Level:** PPDU rms is 0.189, 0.184 and 0.186, the same for every LNA index, and L-LTF SNR is 34.4 dB in all three. Either the LNA index is not applied or a digital AGC normalises the level.
 - **Conclusion:** the floor is not ADC saturation. RX analog compression can't be ruled out while the gain doesn't actually change, so a test needs an external attenuator or a verified gain change.
+
+## 2026-12-21: the floor explained
+- The "-4 dB EVM" and "-10 dB TX floor" above are TX compression plus an artifact of the last data symbol (its post-FEC pad
+  tones are not null on air; they vary per PPDU). `residual.py`, `lastsym2.py`: symbols 0-3 repeat to -29 dB between PPDUs.
+- A phase or gain drifting within the PPDU was tested and rejected (`tvphase.py`). A TX limiter or polynomial explains part
+  of the repeatable error (-8.7 to about -11.9 dB, `determ.py`, `gmp.py`); an RX one hardly any.
+- Lower TX power removes most of it: `evmpow.py`, `paintq.py`; numbers in ../README.md.

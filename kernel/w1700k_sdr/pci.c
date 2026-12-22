@@ -71,6 +71,9 @@ struct sdr_device {
 	struct sdr_fwdl *loader;
 	bool dma_exposed, module_pinned;
 	struct mutex map_lock;
+	/* TX_MEM's chunks (push_lock) */
+	void *tx_mem[W1700K_SDR_TX_MEM_CHUNKS];
+	dma_addr_t tx_mem_dma[W1700K_SDR_TX_MEM_CHUNKS];
 	u32 stream_maps;
 	/* CTL hand-off to a running pump. */
 	spinlock_t ctl_lock;
@@ -1006,6 +1009,72 @@ out:
 	return ret;
 }
 
+static void sdr_tx_mem_free(struct sdr_device *sdr)
+{
+	unsigned int i;
+
+	for (i = 0; i < W1700K_SDR_TX_MEM_CHUNKS; i++) {
+		if (!sdr->tx_mem[i])
+			continue;
+		dma_unmap_single(&sdr->pdev->dev, sdr->tx_mem_dma[i], W1700K_SDR_TX_MEM_CHUNK,
+				 DMA_TO_DEVICE);
+		free_pages((unsigned long)sdr->tx_mem[i], get_order(W1700K_SDR_TX_MEM_CHUNK));
+		sdr->tx_mem[i] = NULL;
+	}
+}
+
+static int sdr_tx_mem_get(struct sdr_device *sdr, unsigned int i)
+{
+	struct device *dev = &sdr->pdev->dev;
+	void *mem;
+
+	lockdep_assert_held(&sdr->push_lock);
+	if (sdr->tx_mem[i])
+		return 0;
+	mem = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN,
+				       get_order(W1700K_SDR_TX_MEM_CHUNK));
+	if (!mem)
+		return -ENOMEM;
+	sdr->tx_mem_dma[i] = dma_map_single(dev, mem, W1700K_SDR_TX_MEM_CHUNK, DMA_TO_DEVICE);
+	if (dma_mapping_error(dev, sdr->tx_mem_dma[i])) {
+		free_pages((unsigned long)mem, get_order(W1700K_SDR_TX_MEM_CHUNK));
+		return -EIO;
+	}
+	sdr->tx_mem[i] = mem;
+	return 0;
+}
+
+static long sdr_do_tx_mem(struct sdr_device *sdr, void __user *user)
+{
+	struct w1700k_sdr_tx_mem req;
+	unsigned int i;
+	u32 at;
+	int ret;
+
+	if (copy_from_user(&req, user, sizeof(req)))
+		return -EFAULT;
+	i = req.offset / W1700K_SDR_TX_MEM_CHUNK;
+	at = req.offset % W1700K_SDR_TX_MEM_CHUNK;
+	if (req.reserved || i >= W1700K_SDR_TX_MEM_CHUNKS || req.bytes > W1700K_SDR_TX_MEM_CHUNK - at ||
+	    (req.bytes && !req.data))
+		return -EINVAL;
+	mutex_lock(&sdr->push_lock);
+	/* the DMA masks are set with the rings */
+	ret = sdr->loader ? sdr_tx_mem_get(sdr, i) : -ENXIO;
+	if (!ret && req.bytes) {
+		dma_sync_single_range_for_cpu(&sdr->pdev->dev, sdr->tx_mem_dma[i], at, req.bytes,
+					      DMA_TO_DEVICE);
+		if (copy_from_user((u8 *)sdr->tx_mem[i] + at, u64_to_user_ptr(req.data), req.bytes))
+			ret = -EFAULT;
+		dma_sync_single_range_for_device(&sdr->pdev->dev, sdr->tx_mem_dma[i], at, req.bytes,
+						 DMA_TO_DEVICE);
+	}
+	req.dma = ret ? 0 : sdr->tx_mem_dma[i] + at;
+	mutex_unlock(&sdr->push_lock);
+	req.result = ret;
+	return copy_to_user(user, &req, sizeof(req)) ? -EFAULT : ret;
+}
+
 static bool sdr_privileged_ioctl(unsigned int cmd)
 {
 	switch (cmd) {
@@ -1019,6 +1088,7 @@ static bool sdr_privileged_ioctl(unsigned int cmd)
 	case W1700K_SDR_PUSH:
 	case W1700K_SDR_MAC_TX:
 	case W1700K_SDR_MCU_MSG:
+	case W1700K_SDR_TX_MEM:
 		return true;
 	}
 	return false;
@@ -1056,6 +1126,8 @@ static long sdr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return sdr_do_mcu_msg(sdr, user);
 	case W1700K_SDR_MAC_TX:
 		return sdr_do_mac_tx(sdr, user);
+	case W1700K_SDR_TX_MEM:
+		return sdr_do_tx_mem(sdr, user);
 	}
 	return -ENOTTY;
 }
@@ -1153,7 +1225,8 @@ static int sdr_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		.capabilities = W1700K_SDR_CAP_HOST_OWN | W1700K_SDR_CAP_DOWNLOAD |
 				W1700K_SDR_CAP_RESET | W1700K_SDR_CAP_MEM |
 				W1700K_SDR_CAP_STREAM_RX | W1700K_SDR_CAP_CTL | W1700K_SDR_CAP_LED |
-				W1700K_SDR_CAP_PUSH | W1700K_SDR_CAP_MAC_TX | W1700K_SDR_CAP_MCU_MSG,
+				W1700K_SDR_CAP_PUSH | W1700K_SDR_CAP_MAC_TX | W1700K_SDR_CAP_MCU_MSG |
+				W1700K_SDR_CAP_TX_MEM,
 		.vendor = pdev->vendor, .device = pdev->device, .revision = pdev->revision,
 		.max_read = SDR_MMIO_MAX_READ, .bar0_size = sdr->io.bar_size,
 	};
@@ -1214,6 +1287,10 @@ static void sdr_remove(struct pci_dev *pdev)
 	mutex_unlock(&sdr->io_lock);
 	/* Not under io_lock: misc_open takes misc_mtx before sdr_open. */
 	misc_deregister(&sdr->misc);
+	mutex_lock(&sdr->push_lock);
+	if (!sdr->dma_exposed)		/* the device is in reset: it reads nothing any more */
+		sdr_tx_mem_free(sdr);
+	mutex_unlock(&sdr->push_lock);
 	pci_iounmap(pdev, sdr->regs);
 	pci_release_region(pdev, 0);
 	pci_disable_device(pdev);

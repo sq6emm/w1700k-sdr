@@ -25,6 +25,7 @@
 #define W1700K_SDR_CAP_PUSH (1U << 9)
 #define W1700K_SDR_CAP_MAC_TX (1U << 10)
 #define W1700K_SDR_CAP_MCU_MSG (1U << 11)
+#define W1700K_SDR_CAP_TX_MEM (1U << 12)
 
 /* Static identity, served without touching the device. */
 struct w1700k_sdr_info {
@@ -356,4 +357,23 @@ struct w1700k_sdr_mcu_msg {
 	__u32 reserved;
 };
 #define W1700K_SDR_MCU_MSG _IOWR('Q', 0x24, struct w1700k_sdr_mcu_msg)
+
+/*
+ * TX_MEM (W1700K_SDR_CAP_TX_MEM): host memory the device reads transmit payload from. The first call
+ * allocates W1700K_SDR_TX_MEM_CHUNKS physically contiguous chunks of W1700K_SDR_TX_MEM_CHUNK bytes,
+ * kept until the module goes. `data` is copied to `offset` (inside one chunk; 0 bytes: only the
+ * address) and handed to the device; `dma` is the bus address of that place, for a MAC TXP's
+ * buffer pointers. The driver starts nothing with it.
+ */
+#define W1700K_SDR_TX_MEM_CHUNK (4U << 20)
+#define W1700K_SDR_TX_MEM_CHUNKS 4U
+struct w1700k_sdr_tx_mem {
+	__aligned_u64 data;	/* in: user pointer */
+	__aligned_u64 dma;	/* out */
+	__u32 offset;		/* in: 0..CHUNK * CHUNKS */
+	__u32 bytes;		/* in: 0..CHUNK */
+	__s32 result;		/* out */
+	__u32 reserved;
+};
+#define W1700K_SDR_TX_MEM _IOWR('Q', 0x25, struct w1700k_sdr_tx_mem)
 #endif

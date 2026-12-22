@@ -117,6 +117,69 @@ Sent with `CTTXP=1 PKTFT=0 FBUF=0xe0100000 EVICT=0x40000 EVBASE=0xe0180000 LWOVR
 
 The ~10–12 dB ceiling matches the TX in-band floor (about −10 dB) seen in all captures; the model gives more. Unpainted captures read about 0 dB.
 
+### The −10 dB "floor" was the transmitter in saturation [measured, 2026-12-21]
+
+The rate-power table copied from stock (TMAC `0x830e4140..0x830e42e0`, signed bytes) drives the TX into compression:
+on our captures the gain fell 6 dB and the phase turned ~20° from small to large amplitudes. `PWRTAB=N` in
+`tools/ehttx.py` shifts the whole table (TXV power byte 09 → f3 at −22). Known 996 B MCS0 frame, data symbols 0–3:
+
+| PWRTAB | EVM, one PPDU | EVM, PPDUs averaged |
+|---|---|---|
+| 0 (as before) | −8.3 dB | −8.7 dB |
+| −8 | −11.2 | −11.5 |
+| −16 | −15.3 | −15.4 |
+| −22 | −21.3 | −25.4 |
+| −28 | −21.7 | −25.2 |
+
+Painted 1-symbol MCS10 frame (pb_mcs10_1): EVM −8.4 → −20 to −22 dB; contrast 9.7 → 16.0 dB (mean power) and
+13.0 → 21.1 dB (medians), with `PWRTAB=-22` and the band-1 receiver at LNA 3, LPF 5 (`plots/paint_power.png`; model 29.6).
+What is left at low power is at least partly the receiver's noise and other traffic. PWRTAB −20 captured no PPDU, not explained.
+
+The earlier "EVM −4 dB" also counted the last data symbol, whose post-FEC pad tones the PHY fills with something that
+changes per PPDU, while the model has zeros there. Tools: `tools/pwrsweep.sh`, `rx/evmpow.py`, `rx/paintq.py`.
+
+### Arbitrary 320 MS/s waveforms, one symbol at a time [measured, 2026-12-21]
+
+`rx/model/eht_shape.py` picks payload bits so the data subcarriers land near chosen COMPLEX points (phase too: the LDPC
+constraints are absorbed by the least significant bits), so the FFT part of a data symbol (12.8 µs, 4096 samples) approximates any
+waveform within the 320 MHz channel. MCS10, one symbol, 3665 B frames, `PWRTAB=-22`, made by `rx/wavegen.py`, received on band 1 and judged by
+`rx/waveval.py` with the channel taken from the other captures (error power / signal power, whole time waveform):
+
+| waveform | model | received (median) |
+|---|---|---|
+| chirp, 280 MHz in 12.8 µs | −10.8 dB | −8.5 dB |
+| single-carrier QPSK, 200 Msym/s | −8.1 | −4.5 (7 % symbol errors) |
+| complex Gaussian noise | −9.2 | −5.4 |
+
+Limits: one symbol per PPDU (MPDU ≤ 4000 B), after ~50 µs of Wi-Fi preamble that cannot be changed; the 0.8 µs before the symbol is a copy of
+its end; pilots, the gaps between the 80 MHz blocks and the band edges are not ours. On the data tones alone the model reaches −17.2 / −12.6 / −13.7 dB.
+In the model MCS13 gains 1–3 dB more, but needs a 4890 B frame. Plot: `plots/arbitrary_wave.png`.
+
+### Milliseconds of arbitrary 320 MS/s waveform [measured, 2026-12-22]
+
+One transmission now carries up to 392 data symbols (5.33 ms), all of them ours, and transmissions follow each other ~53 µs apart
+(preamble included): about 99 % of the time is waveform. `tools/txiq.py IN.cs16` encodes a 320 MS/s file and sends it once (up to ~10.5 ms).
+Plot: `plots/stream_1ms.png` (one 1.09 ms transmission each: text, 280 MHz sweeps, 200 Msym/s QPSK).
+
+What it took (`tools/ampdu.py` does all of it):
+- **A-MPDU.** A queued frame is at most 4095 B with its TXD, so long PPDUs are aggregates. `AGG_EN` = bit 31 of PLE `ALLOCATE_2` (0x820c0358), the
+  station's own AC queue (QID 8 for WMM set 2: `C_EN_QUEUE_0 = 0x8001a000 | 8 << 24 | wcid`, TXD Q_IDX 8), LWTBL DW4 window != 0, AGG limits
+  0x830e2020.. raised, sequence numbers counting up.
+- **More than one TXP buffer** needs mt76's `{buf0, len0 | len1 << 16, buf1}` layout; the "pairs" layout hung MACTX. (That was half of the "4000 B MPDU limit".)
+- **PLE_FUNC_CTRL_0 0x820c0060 = 0xffe20010** (stock; ours was 0xffa20050). Without it null delimiters appear between the MPDUs from ~120 µs on.
+- **Payload in the host's RAM:** driver ioctl `TX_MEM` (16 MiB, client `w1700k-txmem`). In the TXP length word bit 15 = last and bit 14 = chip-local address:
+  0xc000 for WM CRAM, 0x8000 for host memory. `HOST_REPORT0` 0x820c0090 bit 1 set, or the PLE pages of such frames never come back.
+- **Planned length:** the MAC plans the PSDU from `TXBYTE` in `ALLOCATE_2`; frame length + 4 gives exactly what `rx/model/eht_stream.py` expects (checked 80..392 symbols).
+- **Contention:** the EDCA words that matter are 0x830e30b0..0x13c.
+- **Lead-in:** the first PPDU after TX opens takes only ~115 KB; 29 throwaway frames absorb it and every later PPDU is one whole piece.
+
+Quality (MCS13): the frames hit the wanted points to −13.5 dB (QPSK), −14.7 (noise), −10 (sweep, text) in the model; on air the symbols match the frames
+to about −24 dB EVM for random payload, −18 dB for the QPSK. The receiver used here (band 1 through stray coupling) has deep notches, so the waveform itself reads
+−5 dB over the whole band (−10 to −11.5 dB where the coupling is good; 200 Msym/s QPSK: 9 % symbol errors).
+
+Limits: the 0.8 µs before every 12.8 µs is a copy of its end; pilots, the gaps between 80 MHz blocks and the preamble are not ours; ~1024 frames a run
+(block-ack window: nothing moves it yet), so no endless stream; the random load states remain (`tools/acload.sh`).
+
 ### 2-D picture (time × frequency)
 
 `plots/paint_2d.png` shows "SQ6EMM" in a 5×7 font, doubled vertically, over 36 columns. Each column is one MCS10 1-symbol body (`dumps/col/`, `col_seq.txt`), sent as a continuous unicast stream and captured. `tools/colrun.sh` does this: it uses `capseq.py` with `ehttx.py BODYSEQ` and reloads and resumes whenever the load dies.
@@ -139,7 +202,7 @@ The layout that works is the one the stock test mode uses (`stock_ple.json`, fid
   - pads the PSDU with null delimiters `00 00 14 4e` up to its own length (TXV10).
 - **PLE allocation:** allocate just 16 words (TXD + TXP, one page), as stock does (`FBUFNW`). Allocating the whole frame length gives PLE `err 00080810` (QSTRUCT, DATA_OPER_P1, PAGE_UDF_P1) for frames > ~2 KB and kills the load.
 - **MAC TXP** (connac3): `token|0x8000`, TID, then `{buf, len[11:0] | addr_h[13:12] | 0xc000 last}` per buffer.
-- **MPDU length limit:** 4000 B works; 4090 B and longer (also split over several TXP buffers) gives PLE `err1 00100000` (BN2_MACTX_HANG) and kills the load. Paint therefore uses one symbol at MCS9/MCS10.
+- **MPDU length limit** (explained above: buffer list layout, and 4095 B a queued frame)**:** 4000 B works; 4090 B and longer (also split over several TXP buffers) gives PLE `err1 00100000` (BN2_MACTX_HANG) and kills the load. Paint therefore uses one symbol at MCS9/MCS10.
 - **Dead ends along the way:**
   - SF TXD with the frame in the PLE (the old method) sends a stale buffer;
   - CT+TXP with the frame in the PLE: frames ≤ 600 B are fine, longer ones get a 320 B block from fid 0x1fff.

@@ -87,7 +87,7 @@ def refine_start(x, coarse, search=6 * US):
     return t0, float(s[i] / (np.linalg.norm(ref) * np.sqrt(np.mean(np.abs(seg) ** 2) * 1024) + 1e-30))
 
 
-def find_ppdus(snaps, thr=0.006, min_us=50, max_us=400, snap_ids=None):
+def find_ppdus(snaps, thr=0.006, min_us=50, max_us=1700, snap_ids=None):
     """[(snap, t0, burst_len_us, score)]"""
     out = []
     for si, x in enumerate(snaps):

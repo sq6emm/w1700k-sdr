@@ -11,7 +11,7 @@ from kernel_build import CC, INCLUDE, ROOT, SDR, TESTS, UAPI, CProgram, have_com
 
 CLIENTS = {'probe': 'mt7996-probe', 'download': 'mt7996-download',
            'stream': 'mt7996-stream', 'ctl': 'mt7996-ctl', 'ledd': 'w1700k-led',
-           'mactx': 'w1700k-mactx', 'mcu': 'w1700k-mcu'}
+           'mactx': 'w1700k-mactx', 'mcu': 'w1700k-mcu', 'txmem': 'w1700k-txmem'}
 
 # The ABI the clients are built against (W1700K_SDR_ABI_VERSION 5). A change
 # here is an ABI change: bump the version and rebuild module and clients.
@@ -34,6 +34,7 @@ LAYOUT = {
     'W1700K_SDR_DOWNLOAD': 0xc0405115, 'W1700K_SDR_RESET_MT': 0x80205116,
     'W1700K_SDR_READ_MEM': 0x40185117, 'W1700K_SDR_STREAM_RX': 0xc0d0511f,
     'W1700K_SDR_CTL': 0xc3205120, 'W1700K_SDR_LED': 0x40045121, 'abi': 5,
+    'w1700k_sdr_tx_mem': 32, 'w1700k_sdr_tx_mem.result': 24, 'W1700K_SDR_TX_MEM': 0xc0205125,
     'w1700k_sdr_mac_tx': 32, 'w1700k_sdr_mac_tx.result': 28, 'W1700K_SDR_MAC_TX': 0xc0205123,
     'w1700k_sdr_mcu_msg': 72, 'w1700k_sdr_mcu_msg.result': 60, 'W1700K_SDR_MCU_MSG': 0xc0485124,
 }
@@ -81,7 +82,8 @@ class KernelClientTests(unittest.TestCase):
                'mt7996-stream': ('/dev/null', '--seconds', '0'),
                'mt7996-ctl': ('/dev/null',),
                'w1700k-led': ('/dev/null', '--colour', 'mauve'),
-               'w1700k-mactx': ('/dev/null',), 'w1700k-mcu': ('/dev/null',)}
+               'w1700k-mactx': ('/dev/null',), 'w1700k-mcu': ('/dev/null',),
+               'w1700k-txmem': ('/dev/null', 'f', '0', 'x')}
         for name in CLIENTS.values():
             with self.subTest(client=name):
                 result = self.run_client(name)

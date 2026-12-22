@@ -213,8 +213,9 @@ sender (send.py, paced) --UDP--> w1700k-web: recv, cs16 -> cs8, Q 56 ns ahead (8
   receiver: the mirror at -63.5 (33 dBc; -38.6 without the skew compensation), the images at
   -fs -54.7 and +fs -62.0, the floor -103 [measured, 5 of 6 runs; one gave a -50 mirror]. A 1 MS/s
   cs16 tone at +100 kHz: the mirror 37 dBc down. None of the DSP's samples late.
-- **Band 0 only.** DSP cores 1 and 2 answer, but read 0 at every band's PHY: how (or whether) they
-  reach the MT7977s is not known yet.
+- **Band 0 only, in the server so far.** The hardware is not the limit: a DSP core sees its own band's
+  PHY at band 0's addresses (core b's 0x8308xxxx is the MCU view's 0x8308xxxx + b << 20) and
+  0xfee1c001 at the others [measured, 2026-12-21; the claim that cores 1 and 2 reach no PHY was wrong].
 
 Use: key 2.4 GHz in `tone` and wait for its check (the page does both: I/Q, **from the network**),
 then `{"op":"txstream","rate":8e6,"port":5555,"format":"cs8","skew_ns":56}`. It runs on the
@@ -275,6 +276,10 @@ status, and +0xfc08 (CTL_2) is a DC word, **Q [27:16], I [11:0], 12 bits each**.
 - The stream (OCC_BENCH_STREAM_PATTERN) still carries signed bytes and plays them times 16, so the
   12 bits are not yet used end to end. 16 MS/s for 30 s: 963 MB, no datagram lost, no sample late.
   With the receiver streaming, one start-up and one 1.6 ms underrun were seen.
+- Bands 1 and 2 take it too, from DSP cores 1 and 2 writing 0x8308fc08 (above): a looped 64-sample
+  tone at 5760 MHz, no sample late up to 640 MHz / 41 = **15.61 MS/s** (16 MS/s is late: about
+  15.7 comes out), the mirror 16-21 dB down with no correction [measured, 2026-12-21, chain 1, bench only: not
+  streamed from the network, and the bands not run at once].
 - The server saves the eleven words the setup writes (tx_pattern_setup) and puts them back when the
   stream ends. The carrier's null stays in the TX LO-leakage words.
 - Field names worth knowing from the same header:
@@ -320,9 +325,19 @@ status, and +0xfc08 (CTL_2) is a DC word, **Q [27:16], I [11:0], 12 bits each**.
   tones; a real one is there 100 % of the time.
 - **No arbitrary-sample path beyond these.** No block that plays a sample buffer into the DAC was
   found (the stock WM, TESTMODE and mt_wifi.ko have frame, continuous-TX, tone and capture only),
-  and DSP cores 1 and 2 reach no PHY. The continuous-TX frame generator gave only a ~27 MHz
+  and none is known in public sources. The test-signal generator (BN +0xa004..+0xa054) is no way in
+  either: it makes the PHY send Wi-Fi PPDUs of its own (broken-off bursts: the 0.8 us / 3.2 us
+  training periods, then data) from 20 words, with no sample memory. On band 2 the BW160 words gave
+  160 MHz, the same words with the BW320 code still 160 MHz, and the DPD sweep's own BW320 words
+  nothing [measured, 2026-12-21]. The continuous-TX frame generator gave only a ~27 MHz
   block on band 0 (its band set to 20 MHz); writing the band word BN +0x1000 [27:24] reconfigures
   the receive path too.
+
+## 320 MS/s through the MAC [measured, 2026-12-22, bench tools only]
+
+Wi-Fi 7 transmissions (EHT-320, 4096-QAM) whose payload is chosen so that their symbols approximate any waveform in 320 MHz: up to 5.3 ms each,
+~53 us apart, from a 320 MS/s I/Q file. Not raw samples: every 13.6 us starts with a 0.8 us repeat, each transmission with a Wi-Fi preamble, and the
+encoding error is -10 to -15 dB. Tools, recipe and measurements: `re/eht320/README.md`. The payload comes from the driver's `TX_MEM` (host RAM).
 
 ## On the page
 
