@@ -132,7 +132,10 @@ static void read_windows(void)
 		{ 0x000e00f0, 4, true }, { 0x000e0010, 4, true },
 		{ 0x000e0000, 4096, true }, { 0x000e0ffc, 8, false },
 		{ 0x000dfffc, 4, false }, { 0x00000000, 4, false },
-		{ 0x000d4208, 4, false },	/* WFDMA: not a read window */
+		/* The host's WFDMA0 rings, and nothing on either side. */
+		{ 0x000d4208, 4, true }, { 0x000d4000, 4096, true },
+		{ 0x000d4ffc, 8, false }, { 0x000d3ffc, 4, false },
+		{ 0x000d5000, 4, false },
 		{ 0x00800000, 64, true }, { 0x0080fffc, 4, true },
 		{ 0x0080fffc, 8, false }, { 0x007ffffc, 4, false },
 		{ 0x00900000, 64, true }, { 0x00901000, 4, true },

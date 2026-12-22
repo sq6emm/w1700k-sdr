@@ -7,6 +7,10 @@
 #include "dma-mocks.h"
 
 #define NSEC_PER_SEC UINT64_C(1000000000)
+#define NSEC_PER_MSEC UINT64_C(1000000)
+#ifndef ALIGN
+#define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
+#endif
 struct mutex { bool held; };
 static inline void mutex_init(struct mutex *m) { m->held = false; }
 static inline int mutex_trylock(struct mutex *m)
@@ -24,6 +28,7 @@ static inline void mutex_lock(struct mutex *m) { CHECK(!m->held); m->held = true
 static bool interrupted;
 #define current NULL
 static inline int signal_pending(void *task) { (void)task; return interrupted; }
+static inline int fatal_signal_pending(void *task) { return signal_pending(task); }
 static inline int pci_channel_offline(struct pci_dev *p) { return p->offline; }
 static u64 now, time_step;
 static unsigned int sleeps, ticks, interrupt_at, offline_at;
