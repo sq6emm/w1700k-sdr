@@ -1,7 +1,7 @@
 """ampdu.py: A-MPDUs of our own bytes from the station's AC queue, band 2 (TRANSMITS; dummy loads). The key is AGG_EN, bit 31 of
 the PLE's ALLOCATE_2 word. Library; aggbig() at the end is a size test."""
 import sys, time, os, json, subprocess
-UNIT = 'root@192.168.12.83'
+from where import UNIT
 import ampscan as A
 from ampscan import rf, P, W, ARB, words
 QN = 8; PITCH = 0x1000; CRAM = 0xe0100000; NMAX = 128

@@ -46,7 +46,9 @@ int main(int argc, char **argv)
 	}
 	printf("{\"at\":\"txmem\",\"ok\":%s,\"errno\":\"%s\",\"dma\":[", rc ? "false" : "true",
 	       rc ? strerror(err) : "");
-	for (i = 0; i < W1700K_SDR_TX_MEM_CHUNKS; i++) {
+	/* a chunk asked about is a chunk allocated: only those in use, and the first four */
+	n = (at + W1700K_SDR_TX_MEM_CHUNK - 1) / W1700K_SDR_TX_MEM_CHUNK;
+	for (i = 0; i < (n > 4 ? n : 4); i++) {
 		memset(&req, 0, sizeof(req));
 		req.offset = i * W1700K_SDR_TX_MEM_CHUNK;
 		if (ioctl(fd, W1700K_SDR_TX_MEM, &req))

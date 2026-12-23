@@ -333,11 +333,14 @@ status, and +0xfc08 (CTL_2) is a DC word, **Q [27:16], I [11:0], 12 bits each**.
   block on band 0 (its band set to 20 MHz); writing the band word BN +0x1000 [27:24] reconfigures
   the receive path too.
 
-## 320 MS/s through the MAC [measured, 2026-12-22, bench tools only]
+## 320 MS/s through the MAC [measured, 2026-12-23, bench tools only]
 
-Wi-Fi 7 transmissions (EHT-320, 4096-QAM) whose payload is chosen so that their symbols approximate any waveform in 320 MHz: up to 5.3 ms each,
-~1 ms apart (83 % of the time on air), without end, repeating up to 41 ms of a 320 MS/s I/Q file; fed by the WM (`firmware/stream/txa.h`). Not raw samples: every 13.6 us starts with a 0.8 us repeat, each transmission with a Wi-Fi preamble, pilots are in every symbol (newer work cancels the pilots and halves the repeat: `re/hunt/README.md`), and the
-encoding error is -10 to -15 dB. Tools, recipe and measurements: `re/eht320/README.md`. The payload comes from the driver's `TX_MEM` (host RAM).
+`re/wave320/tx320.sh FILE.cs16 SECONDS` plays a 320 MS/s I/Q file of up to 0.59 s round and round. It is not raw samples: the
+file travels inside Wi-Fi 7 transmissions (EHT-320) whose payload is chosen so that what leaves the antenna port comes close to
+it, in 306 MHz. Our signal is there ~93 % of the time (4.4 ms on, ~0.33 ms of pause and preamble), the first 0.4 us of every
+13.2 us repeat their end, the pilots are cancelled, and the error over the whole signal is -11 dB for noise-like signals, -14 dB for
+sweeps that repeat every 12.8 us. The payload comes from the driver's `TX_MEM` (host RAM), and the WM feeds the MAC
+(`firmware/stream/txa.h`). How it works: `re/wave320/README.md`, `re/hunt/README.md`, `re/eht320/README.md`.
 
 ## On the page
 

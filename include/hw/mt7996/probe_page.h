@@ -532,16 +532,19 @@
 #define   MT7996_PROBE_TXA_ST_REFUSED     3u
 #define   MT7996_PROBE_TXA_ST_NO_PAGE     4u	/* the PLE gave no page though it counted some free */
 #define MT7996_PROBE_TXA_FRAMES           (MT7996_PROBE_TXA_BASE + 0x08u)	/* frames to queue in all, the lead-in too; may be raised while it runs */
-#define MT7996_PROBE_TXA_SLOTS            (MT7996_PROBE_TXA_BASE + 0x0cu)	/* 4 KiB slots used, 1..4096, a multiple of PER */
+#define MT7996_PROBE_TXA_SLOTS            (MT7996_PROBE_TXA_BASE + 0x0cu)	/* 4 KiB slots used, 1..65536, a multiple of PER */
 #define MT7996_PROBE_TXA_PER              (MT7996_PROBE_TXA_BASE + 0x10u)	/* frames a PPDU, 1..512 */
 #define MT7996_PROBE_TXA_LENS             (MT7996_PROBE_TXA_BASE + 0x14u)	/* bytes of a frame [15:0], of a PPDU's last [31:16] */
 #define MT7996_PROBE_TXA_LEAD             (MT7996_PROBE_TXA_BASE + 0x18u)	/* throwaway frames first [15:0], their bytes [31:16] */
 #define MT7996_PROBE_TXA_QUEUE            (MT7996_PROBE_TXA_BASE + 0x1cu)	/* the station's index [11:0], the queue [22:16], every other PPDU's TID [26:24] */
+#define   MT7996_PROBE_TXA_QUEUE_AMSDU    (1u << 31)	/* a frame: an A-MSDU MPDU of four buffers in four slots; LENS: their bytes in all; SLOTS a multiple of 4 PER; LEAD 0 */
 #define MT7996_PROBE_TXA_KEEP             (MT7996_PROBE_TXA_BASE + 0x20u)	/* PLE pages left free */
 #define MT7996_PROBE_TXA_QUEUED           (MT7996_PROBE_TXA_BASE + 0x24u)	/* firmware: frames queued, ever */
 #define MT7996_PROBE_TXA_LOW              (MT7996_PROBE_TXA_BASE + 0x28u)	/* firmware: the most PLE pages seen free once filled */
 #define MT7996_PROBE_TXA_PACE             (MT7996_PROBE_TXA_BASE + 0x2cu)	/* 720 MHz cycles from one frame to the next, at least; may be changed while it runs */
-#define MT7996_PROBE_TXA_DMA(n)           (MT7996_PROBE_TXA_BASE + 0x30u + 4u * (n))	/* bus address of slots 1024 n.. */
+#define MT7996_PROBE_TXA_DMA(n)           (MT7996_PROBE_TXA_BASE + 0x30u + 4u * (n))	/* bus address of slots 1024 n.., up to 4096 slots */
+/* With more slots than that: 64 such words here, in the free top of ULM1 (mcu_map.h). */
+#define MT7996_PROBE_TXA_TABLE(n)         (MT7996_WM_ULM1_TOP_FREE_BASE + 4u * (n))
 #define MT7996_PROBE_TXA_END              (MT7996_PROBE_TXA_BASE + 0x40u)
 
 /* ------------------------------------------------------------------------

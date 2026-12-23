@@ -2,12 +2,12 @@
 entry for wcid 3 (copied from the stock test mode), via the PLE CPU port. env APPLY=groups (stock values first), NOACK=1,
 N=frames. Prints PHY counters, captured TXV and MIB."""
 import sys, time, struct, json, os, subprocess
-sys.path.insert(0, '/home/dawszy/git/my/w1700k-sdr/host'); sys.path.insert(0, '/tmp/claude-1000/s/893765047286/scratchpad')
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE, HERE+'/../../../host']
 from w1700k import config as c, rf
 from w1700k.unit import Unit
 from w1700k.wm import Wm
 import coda
-st = json.load(open('/tmp/claude-1000/s/893765047286/scratchpad/' + os.environ.get('LWSRC', 'stock_ple.json')))
+st = json.load(open(HERE+'/../dumps/'+os.environ.get('LWSRC', 'stock_ple.json')))
 st = st.get('tx', st)
 g = lambda a: st['%08x' % a]
 W = 3

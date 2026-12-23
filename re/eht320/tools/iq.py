@@ -1,10 +1,10 @@
 """Fetch IQ snapshots from the unit: iq.grab(slices) -> (centre, rate, complex numpy array)."""
 import ssl, struct, urllib.request
 import numpy as np
-TOKEN = open('/tmp/claude-1000/s/893765047286/scratchpad/token').read().strip()
+from where import HOST, token
 CTX = ssl._create_unverified_context()
 def grab(slices=32):
-    req = urllib.request.Request(f'https://192.168.12.83/api/iq/{slices}', headers={'Authorization': f'Bearer {TOKEN}'})
+    req = urllib.request.Request(f'https://{HOST}/api/iq/{slices}', headers={'Authorization': f'Bearer {token()}'})
     d = urllib.request.urlopen(req, context=CTX, timeout=20).read()
     assert d[:4] == b'W1IQ', d[:40]
     centre, rate, n = struct.unpack_from('<dII', d, 8)

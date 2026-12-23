@@ -2,7 +2,7 @@
 # goodload.sh [tries]: reload band 2 (320 MS/s, 5760 MHz) until five broadcast frames give
 # exactly five clean EHT-320 PPDUs, twice in a row. Exit 0 when found.
 D=$(dirname "$(readlink -f "$0")")
-A=/tmp/claude-1000/s/893765047286/scratchpad/api.py
+A=$D/api.py
 for t in $(seq 1 ${1:-10}); do
   python3 $A '{"op":"stop"}' '{"op":"load","band":2}' "{\"op\":\"configure\",\"band\":2,\"sample_rate\":320000000,\"lo_hz\":${LO:-5760000000}}" '{"op":"start"}' '{"op":"stop"}' '{"op":"gain","agc":false,"lna":0,"lpf":0}' >/dev/null
   ok=1
